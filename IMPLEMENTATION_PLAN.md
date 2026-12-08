@@ -1,6 +1,6 @@
 # Implementation Plan: `LLM_Client` — Standalone Zero-Dependency LLM Calling & Failover Engine (v1.2.2)
 
-> **Spec 状态**: `CODE_REVIEW`（`v1.2.2` 读体阶段 `ConnectionResetError` / socket / TLS 断连异常统一封口，已在 `fix/v1.2.2-conn-reset` 实现并通过 `29/29` 离线单测）
+> **Spec 状态**: `DONE`（`v1.2.2` 读体阶段 `ConnectionResetError` / socket / TLS 断连异常统一封口，已在 `fix/v1.2.2-conn-reset` 实现、通过 `29/29` 离线单测并合入 `main`）
 > **版本与 Schema**: 模块导出 `__version__ = "1.2.2"`；配置 `"schema_version": 1`（零破坏性变更）
 > **仓库与分支**: `/Volumes/OSX ExtNVME/code_projects/Alice-muse-antigravity/LLM_Client`，基线 `main`（`v1.2.1` / `a2a5cfe`），目标分支 `fix/v1.2.2-conn-reset`
 > **设计定位**: **1 份纯标准库、线程安全的 `llm_client.py` + 多套外部业务 `config.json` + 共享 `providers.json`**，坚持**第一性原则、奥卡姆剃刀原则、最小原子化原则**：快速、稳定、零后台线程、无冗余复杂度。

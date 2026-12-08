@@ -4,7 +4,7 @@
 
 ## 1. Current State
 - **Version / Schema**: `__version__ = "1.2.2"` | `schema_version = 1`
-- **Status**: **`fix/v1.2.2-conn-reset` in `CODE_REVIEW`** (`29/29` offline tests passing, including real loopback `HTTPServer` chunked socket tests and mid-read `ConnectionResetError` regression test).
+- **Status**: **v1.2.2 Frozen & Merged on `main`** (`29/29` offline tests passing, including real loopback `HTTPServer` chunked socket tests and mid-read `ConnectionResetError` regression test).
 - **Role**: Machine-wide, zero-dependency, thread-safe Python stdlib LLM calling & failover engine shared across downstream projects (`nex-next`, QDII, subtitle translation, reading guides, Horizon).
 - **Non-Goals (v1.2)**: No streaming (`stream`/SSE), no Tool Calling (`tools`/`tool_choice` explicitly rejected), no `surrogate` auth (`bearer` only), no runtime mutation of `config.json`.
 

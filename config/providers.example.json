@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "providers": {
+    "gateway-proxy": {
+      "base_url": "https://example.invalid/v1/chat/completions",
+      "auth_mode": "bearer",
+      "secret_names": ["GATEWAY_API_KEY"],
+      "timeout_s": 35,
+      "retry_on_transient": false
+    },
+    "direct-provider-a": {
+      "base_url": "https://example.invalid/v1/chat/completions",
+      "auth_mode": "bearer",
+      "secret_names": ["DIRECT_A_KEY_1", "DIRECT_A_KEY_2"],
+      "timeout_s": 90,
+      "retry_on_transient": true
+    },
+    "surrogate-example": {
+      "base_url": "https://example.invalid/v1/chat/completions",
+      "auth_mode": "surrogate",
+      "credential_name": "YOUR_CREDENTIAL_NAME",
+      "timeout_s": 60,
+      "retry_on_transient": true
+    }
+  }
+}

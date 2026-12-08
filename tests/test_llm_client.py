@@ -1,0 +1,459 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+import llm_client
+from llm_client import (
+    AttemptRecord,
+    BadRequestError,
+    CallResult,
+    CapHit,
+    ConfigError,
+    ContentFilteredError,
+    EmptyResponseError,
+    LLMClient,
+    LLMClientError,
+    ProviderDown,
+    SlotHandle,
+    WallTimeout,
+    __version__,
+    call,
+    load_secrets,
+    scrub,
+)
+
+
+def _fake_http_response(payload: dict) -> mock.MagicMock:
+    resp = mock.MagicMock()
+    resp.read.return_value = json.dumps(payload).encode("utf-8")
+    resp.__enter__.return_value = resp
+    resp.__exit__.return_value = False
+    return resp
+
+
+def _make_http_error(code: int, body: str = "", reason: str = "Err") -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        "https://example.invalid/v1/chat/completions",
+        code,
+        reason,
+        hdrs={},  # type: ignore[arg-type]
+        fp=io.BytesIO(body.encode("utf-8")),
+    )
+
+
+def _base_cfg() -> dict:
+    return {
+        "schema_version": 1,
+        "defaults": {"call_timeout_s": 45, "params": {"temperature": 0.2}},
+        "roles": {
+            "translate": [
+                {
+                    "name": "gw-free",
+                    "model": "m-gw",
+                    "provider": "p-gw",
+                    "tier": "free",
+                    "params": {"max_tokens": 1000},
+                },
+                {
+                    "name": "dir-free",
+                    "model": "m-dir",
+                    "provider": "p-dir",
+                    "tier": "free",
+                    "params": {"max_tokens": 2000},
+                },
+                {
+                    "name": "dir-paid",
+                    "model": "m-paid",
+                    "provider": "p-dir",
+                    "tier": "paid",
+                    "params": {"max_tokens": 4000, "reasoning_effort": "low"},
+                },
+            ]
+        },
+        "providers": {
+            "p-gw": {
+                "base_url": "https://example.invalid/gw",
+                "auth_mode": "bearer",
+                "secret_names": ["GW_KEY"],
+                "timeout_s": 30,
+                "retry_on_transient": False,
+            },
+            "p-dir": {
+                "base_url": "https://example.invalid/dir",
+                "auth_mode": "bearer",
+                "secret_names": ["DIR_KEY_1", "DIR_KEY_2"],
+                "timeout_s": 60,
+                "retry_on_transient": True,
+            },
+        },
+    }
+
+
+class TestExplicitSecrets(unittest.TestCase):
+    def test_no_suffix_scan_env_first_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sec_file = Path(td) / "secrets.md"
+            sec_file.write_text(
+                "\n".join(
+                    [
+                        "KEY=from-file",
+                        "KEY_0=must-not-be-scanned",
+                        'export KEY_2="val-2"',
+                        "KEY_DUP='from-file'",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"KEY": "from-env", "KEY_0": "env-0"}, clear=True):
+                # KEY_0 must NOT be scanned when only ["KEY", "KEY_2", "KEY_DUP"] are requested
+                self.assertEqual(load_secrets(["KEY"], path=sec_file), ["from-env"])
+                self.assertEqual(
+                    load_secrets(["KEY", "KEY_2", "KEY_DUP"], path=sec_file),
+                    ["from-env", "val-2", "from-file"],
+                )
+
+    def test_file_fallback_priority(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            llm_f = Path(td) / "llm.md"
+            nex_f = Path(td) / "nex.md"
+            llm_f.write_text("K1=from-llm\n", encoding="utf-8")
+            nex_f.write_text("K1=from-nex\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {"LLM_SECRETS_FILE": str(llm_f), "NEX_SECRETS_FILE": str(nex_f)},
+                clear=True,
+            ):
+                self.assertEqual(load_secrets(["K1"]), ["from-llm"])
+            with mock.patch.dict(os.environ, {"NEX_SECRETS_FILE": str(nex_f)}, clear=True):
+                self.assertEqual(load_secrets(["K1"]), ["from-nex"])
+
+    def test_env_only_skips_disk_and_permission_error_handled(self) -> None:
+        # When all secret_names are in os.environ, filesystem must not be touched
+        with (
+            mock.patch.dict(os.environ, {"K1": "v1", "K2": "v2"}, clear=True),
+            mock.patch.object(Path, "is_file", side_effect=AssertionError("disk access forbidden")),
+        ):
+            self.assertEqual(load_secrets(["K1", "K2"]), ["v1", "v2"])
+
+        # When fallback secrets.md raises PermissionError, env keys still succeed and missing keys don't crash
+        with (
+            mock.patch.dict(os.environ, {"K1": "v1"}, clear=True),
+            mock.patch.object(Path, "is_file", side_effect=PermissionError("sandbox denied")),
+        ):
+            self.assertEqual(load_secrets(["K1", "K2"]), ["v1"])
+            self.assertEqual(load_secrets(["MISSING"]), [])
+
+
+class TestConfigValidationAndOverrides(unittest.TestCase):
+    def test_version_and_no_legacy_symbols(self) -> None:
+        self.assertEqual(__version__, "1.0.0")
+        self.assertFalse(hasattr(llm_client, "PoolStop"))
+        self.assertFalse(hasattr(llm_client, "BudgetExhausted"))
+
+    def test_config_errors(self) -> None:
+        env = {"GW_KEY": "g0", "DIR_KEY_1": "d1"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            # Missing max_paid_calls when paid slot enabled -> fail-closed ConfigError
+            with self.assertRaises(ConfigError):
+                LLMClient(_base_cfg())
+
+            # free_only=True skips paid-only provider key check
+            cfg_paid_only_prov = _base_cfg()
+            cfg_paid_only_prov["roles"]["translate"][2]["provider"] = "p-paid-only"
+            cfg_paid_only_prov["providers"]["p-paid-only"] = {
+                "base_url": "https://example.invalid/paid",
+                "auth_mode": "bearer",
+                "secret_names": ["MISSING_PAID_KEY"],
+            }
+            c = LLMClient(cfg_paid_only_prov, free_only=True)
+            self.assertEqual([s.name for s in c.iter_slots("translate")], ["gw-free", "dir-free"])
+
+            # Bad schema_version
+            bad_ver = _base_cfg()
+            bad_ver["schema_version"] = 2
+            with self.assertRaises(ConfigError):
+                LLMClient(bad_ver, max_paid_calls=1)
+
+            # Duplicate slot name
+            dup_slot = _base_cfg()
+            dup_slot["roles"]["translate"][1]["name"] = "gw-free"
+            with self.assertRaises(ConfigError):
+                LLMClient(dup_slot, max_paid_calls=1)
+
+            # Unknown provider
+            unk_prov = _base_cfg()
+            unk_prov["roles"]["translate"][0]["provider"] = "nope"
+            with self.assertRaises(ConfigError):
+                LLMClient(unk_prov, max_paid_calls=1)
+
+            # Invalid tier
+            bad_tier = _base_cfg()
+            bad_tier["roles"]["translate"][0]["tier"] = "vip"
+            with self.assertRaises(ConfigError):
+                LLMClient(bad_tier, max_paid_calls=1)
+
+            # tools/tool_choice in config params -> ConfigError
+            bad_tools = _base_cfg()
+            bad_tools["roles"]["translate"][0]["params"]["tools"] = [{"type": "function"}]
+            with self.assertRaises(ConfigError):
+                LLMClient(bad_tools, max_paid_calls=1)
+
+            # Relative providers_file with dict config -> ConfigError
+            rel_dict = _base_cfg()
+            rel_dict["providers_file"] = "providers.example.json"
+            with self.assertRaises(ConfigError):
+                LLMClient(rel_dict, max_paid_calls=1)
+
+    def test_relative_providers_file_independent_of_cwd_and_in_memory_override(self) -> None:
+        example_cfg = Path(__file__).resolve().parents[1] / "config" / "models.example.json"
+        orig_text = example_cfg.read_text(encoding="utf-8")
+        env = {"GATEWAY_API_KEY": "gw", "DIRECT_A_KEY_1": "da1"}
+        with tempfile.TemporaryDirectory() as other_cwd:
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(other_cwd)
+                with mock.patch.dict(os.environ, env, clear=True):
+                    client = LLMClient(
+                        example_cfg,
+                        max_paid_calls=1,
+                        providers={"custom-p": {"base_url": "https://example.invalid/c", "secret_names": ["GW_KEY"]}},
+                        roles={
+                            "translate": [
+                                {"name": "tmp", "model": "tmp-m", "provider": "gateway-proxy", "tier": "free"}
+                            ]
+                        },
+                    )
+                    self.assertEqual([h.name for h in client.iter_slots("translate")], ["tmp"])
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(example_cfg.read_text(encoding="utf-8"), orig_text)
+
+
+class TestErrorMatrixAndCallResult(unittest.TestCase):
+    def test_400_422_abort_without_fallback(self) -> None:
+        for code in (400, 422):
+            opener = mock.MagicMock()
+            opener.open.side_effect = _make_http_error(code, body="Authorization: Bearer secret_abc_123456")
+            with (
+                mock.patch.dict(os.environ, {"GW_KEY": "g0", "DIR_KEY_1": "d1"}, clear=True),
+                mock.patch("urllib.request.build_opener", return_value=opener),
+            ):
+                client = LLMClient(_base_cfg(), max_paid_calls=1)
+                with self.assertRaises(BadRequestError) as ctx:
+                    client.invoke_result("translate", "hi")
+            self.assertEqual(opener.open.call_count, 1)
+            self.assertEqual(len(ctx.exception.attempts), 1)
+            self.assertEqual(ctx.exception.attempts[0].status_code, code)
+            self.assertNotIn("secret_abc_123456", str(ctx.exception))
+
+    def test_401_402_429_rotate_key_and_403_404_fallback_with_status_code(self) -> None:
+        events: list[tuple[str, dict]] = []
+        seen_auth: list[str] = []
+
+        def fake_open(req, timeout=90):
+            seen_auth.append(req.headers.get("Authorization", ""))
+            idx = len(seen_auth) - 1
+            if idx == 0:
+                raise _make_http_error(403, "region blocked")  # p-gw -> direct fallback, no retry
+            if idx == 1:
+                raise _make_http_error(401, "bad key 1")       # p-dir key 0 -> rotate
+            if idx == 2:
+                raise _make_http_error(429, "rate limit")      # p-dir key 1 -> rotate -> all fail -> fallback
+            if idx == 3:
+                raise _make_http_error(402, "quota")           # p-dir paid key 0 -> rotate
+            return _fake_http_response(
+                {
+                    "choices": [{"message": {"content": "partial"}, "finish_reason": "length"}],
+                    # No usage field -> must remain None
+                }
+            )
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = fake_open
+        env = {"GW_KEY": "gw0", "DIR_KEY_1": "d1", "DIR_KEY_2": "d2"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+            mock.patch("llm_client.time.sleep") as sleep_mock,
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=2, on_event=lambda ev, **kw: events.append((ev, kw)))
+            res = client.invoke_result("translate", "hi")
+
+        sleep_mock.assert_not_called()
+        self.assertEqual(res.text, "partial")
+        self.assertEqual(res.finish_reason, "length")
+        self.assertIsNone(res.usage)
+        self.assertEqual(res.slot, "dir-paid")
+        self.assertEqual(res.key_index, 1)
+        self.assertEqual(client.paid_calls, 1)  # 402 key rotation did NOT double-count paid_calls
+        self.assertEqual(len(res.attempts), 5)
+        fallbacks = [kw for ev, kw in events if ev == "slot_fallback"]
+        self.assertEqual(fallbacks[0]["status_code"], 403)
+        self.assertEqual(fallbacks[1]["status_code"], 429)
+
+    def test_404_and_non_json_fallback(self) -> None:
+        events: list[tuple[str, dict]] = []
+        non_json_resp = mock.MagicMock()
+        non_json_resp.read.return_value = b"<html>bad gateway</html>"
+        non_json_resp.__enter__.return_value = non_json_resp
+        non_json_resp.__exit__.return_value = False
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = [
+            _make_http_error(404, "model withdrawn"),
+            non_json_resp,
+            _fake_http_response({"choices": [{"message": {"content": "ok-404-json"}}]}),
+        ]
+        env = {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+            mock.patch("llm_client.time.sleep") as sleep_mock,
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=1, on_event=lambda ev, **kw: events.append((ev, kw)))
+            res = client.invoke_result("translate", "hi")
+
+        sleep_mock.assert_not_called()
+        self.assertEqual(res.text, "ok-404-json")
+        self.assertEqual(res.attempts[0].status_code, 404)
+        self.assertEqual(res.attempts[1].error_type, "ProviderDown")
+        fallbacks = [kw for ev, kw in events if ev == "slot_fallback"]
+        self.assertEqual(fallbacks[0]["status_code"], 404)
+
+    def test_content_filter_refusal_and_empty_fallback(self) -> None:
+        opener = mock.MagicMock()
+        opener.open.side_effect = [
+            _fake_http_response({"choices": [{"message": {"content": ""}, "finish_reason": "content_filter"}]}),
+            _fake_http_response({"choices": [{"message": {"content": "   "}, "finish_reason": "stop"}]}),
+            _fake_http_response({"choices": [{"message": {"content": "ok-paid"}, "finish_reason": "stop"}], "usage": {"total_tokens": 12}}),
+        ]
+        env = {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=1)
+            text = client.invoke("translate", "hi")
+
+        self.assertEqual(text, "ok-paid")
+        self.assertIsNotNone(client.last_result)
+        assert client.last_result is not None
+        self.assertEqual(client.last_result.attempts[0].error_type, "ContentFilteredError")
+        self.assertEqual(client.last_result.attempts[1].error_type, "EmptyResponseError")
+        self.assertEqual(client.tokens, 12)
+
+        # Direct call raises typed ContentFilteredError / EmptyResponseError
+        opener2 = mock.MagicMock()
+        opener2.open.return_value = _fake_http_response(
+            {"choices": [{"message": {"content": "sorry", "refusal": "policy"}, "finish_reason": "stop"}]}
+        )
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener2),
+        ):
+            with self.assertRaises(ContentFilteredError):
+                call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-gw"])
+
+    def test_retry_on_transient_and_wall_clock_cascade(self) -> None:
+        # retry_on_transient=False -> no retry on 502
+        opener = mock.MagicMock()
+        opener.open.side_effect = [_make_http_error(502, "bad gw"), _fake_http_response({"choices": [{"message": {"content": "ok"}}]})]
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+            mock.patch("llm_client.time.sleep") as sleep_mock,
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=1)
+            res = client.invoke_result("translate", "hi")
+        self.assertEqual(res.slot, "dir-free")
+        sleep_mock.assert_not_called()
+
+        # retry_on_transient=True with max_wall_s <= 2.0 -> WallTimeout before sleep(2)
+        opener_to = mock.MagicMock()
+        opener_to.open.side_effect = _make_http_error(503, "busy")
+        with (
+            mock.patch.dict(os.environ, {"DIR_KEY_1": "d1"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener_to),
+            mock.patch("llm_client.time.sleep") as sleep_mock2,
+        ):
+            cfg = _base_cfg()
+            cfg["roles"]["translate"] = [cfg["roles"]["translate"][1]]  # p-dir with retry_on_transient=True
+            client_w = LLMClient(cfg, max_wall_s=1.5)
+            with self.assertRaises(WallTimeout):
+                client_w.invoke_result("translate", "hi")
+        sleep_mock2.assert_not_called()
+
+    def test_messages_params_merge_slot_handle_and_tools_guard(self) -> None:
+        seen_bodies: list[dict] = []
+
+        def fake_open(req, timeout=90):
+            seen_bodies.append(json.loads(req.data.decode("utf-8")))
+            return _fake_http_response({"choices": [{"message": {"content": '{"ok":true}'}}]})
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = fake_open
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=1)
+            handle = client.iter_slots("translate")[0]
+            self.assertIsInstance(handle, SlotHandle)
+            client.invoke_slot(
+                handle,
+                messages=[{"role": "user", "content": "hi"}],
+                system="sys",
+                params={"response_format": {"type": "json_object"}, "temperature": 0.7},
+            )
+            with self.assertRaises(ValueError):
+                client.invoke_result("translate", "hi", params={"tools": []})
+            with self.assertRaises(ValueError):
+                client.invoke_result("translate", "hi", messages=[{"role": "user", "content": "x"}])
+
+        self.assertEqual(seen_bodies[0]["messages"], [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}])
+        self.assertEqual(seen_bodies[0]["temperature"], 0.7)
+        self.assertEqual(seen_bodies[0]["max_tokens"], 1000)
+        self.assertEqual(seen_bodies[0]["response_format"], {"type": "json_object"})
+
+    def test_thread_safety_caps_never_exceeded(self) -> None:
+        def fake_open(req, timeout=90):
+            time.sleep(0.01)
+            return _fake_http_response({"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 5}})
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = fake_open
+        cfg = _base_cfg()
+        cfg["roles"]["translate"] = [cfg["roles"]["translate"][2]]  # paid slot only
+        with (
+            mock.patch.dict(os.environ, {"DIR_KEY_1": "d1"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+        ):
+            client = LLMClient(cfg, max_paid_calls=3, call_cap=5)
+
+            def worker(_):
+                try:
+                    return client.invoke("translate", "hi")
+                except CapHit:
+                    return "cap"
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outs = list(pool.map(worker, range(12)))
+
+        self.assertEqual(outs.count("ok"), 3)
+        self.assertEqual(outs.count("cap"), 9)
+        self.assertEqual(client.paid_calls, 3)
+        self.assertEqual(client.calls, 3)
+        self.assertEqual(client.tokens, 15)
+
+
+if __name__ == "__main__":
+    unittest.main()

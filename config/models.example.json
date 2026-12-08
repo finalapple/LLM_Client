@@ -1,56 +1,34 @@
 {
+  "schema_version": 1,
+  "providers_file": "providers.example.json",
   "defaults": {
     "call_timeout_s": 90,
-    "summarize_max_tokens": 2000
+    "params": {}
   },
-  "summarize": {
-    "primary": {
-      "model": "your-gateway-model",
-      "provider": "gateway-proxy",
-      "tier": "free"
-    },
-    "fallback": {
-      "model": "your-direct-free-model",
-      "provider": "direct-provider-a",
-      "tier": "free"
-    },
-    "paid_fallback": {
-      "model": "your-direct-paid-model",
-      "provider": "direct-provider-b",
-      "tier": "paid",
-      "reasoning_effort": "low",
-      "max_tokens": 4000
-    },
-    "paid_fallback_2": {
-      "model": "your-direct-paid-model-2",
-      "provider": "direct-provider-b",
-      "tier": "paid"
-    }
+  "roles": {
+    "translate": [
+      {
+        "name": "gw-free",
+        "model": "your-gateway-model",
+        "provider": "gateway-proxy",
+        "tier": "free",
+        "params": { "max_tokens": 4096 }
+      },
+      {
+        "name": "direct-free",
+        "model": "your-direct-free-model",
+        "provider": "direct-provider-a",
+        "tier": "free",
+        "params": { "max_tokens": 32768 }
+      },
+      {
+        "name": "direct-paid",
+        "model": "your-direct-paid-model",
+        "provider": "direct-provider-a",
+        "tier": "paid",
+        "params": { "max_tokens": 65536, "reasoning_effort": "low" }
+      }
+    ]
   },
-  "providers": {
-    "gateway-proxy": {
-      "base_url": "https://example.invalid/v1/chat/completions",
-      "auth_mode": "bearer",
-      "secret_name": "GATEWAY_API_KEY",
-      "timeout_s": 35
-    },
-    "direct-provider-a": {
-      "base_url": "https://example.invalid/v1/chat/completions",
-      "auth_mode": "bearer",
-      "secret_name": "DIRECT_A_API_KEY",
-      "timeout_s": 90
-    },
-    "direct-provider-b": {
-      "base_url": "https://example.invalid/v1/chat/completions",
-      "auth_mode": "bearer",
-      "secret_name": "DIRECT_B_API_KEY",
-      "timeout_s": 60
-    },
-    "surrogate-example": {
-      "base_url": "https://example.invalid/v1/chat/completions",
-      "auth_mode": "surrogate",
-      "credential_name": "YOUR_CREDENTIAL_NAME",
-      "timeout_s": 60
-    }
-  }
+  "providers": {}
 }

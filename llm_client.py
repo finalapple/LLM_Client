@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import http.client
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _READ_CHUNK_BYTES = 4096
@@ -296,6 +297,11 @@ def _read_bounded(
     chunks: list[bytes] = []
     total = 0
     sock = _get_raw_sock(resp)
+    read_fn = (
+        resp.read1
+        if (callable(getattr(type(resp), "read1", None)) or "read1" in getattr(resp, "__dict__", ()))
+        else resp.read
+    )
     while True:
         now = time.monotonic()
         rem = attempt_deadline - now
@@ -313,7 +319,7 @@ def _read_bounded(
             except OSError:
                 pass
         try:
-            chunk = resp.read(_READ_CHUNK_BYTES)
+            chunk = read_fn(_READ_CHUNK_BYTES)
         except (TimeoutError, socket.timeout) as exc:
             try:
                 resp.close()
@@ -478,7 +484,7 @@ def _send_with_retry(
                 continue
             raise ProviderDown(last_err, attempts=tuple(attempts), status_code=e.code) from e
 
-        except (TimeoutError, socket.timeout, urllib.error.URLError) as e:
+        except (TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException) as e:
             latency = round(time.monotonic() - t0, 4)
             if deadline is not None and time.monotonic() >= deadline:
                 attempts.append(

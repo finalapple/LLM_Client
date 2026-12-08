@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import http.server
 import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -162,7 +164,7 @@ class TestExplicitSecrets(unittest.TestCase):
 
 class TestConfigValidationAndOverrides(unittest.TestCase):
     def test_version_and_no_legacy_symbols(self) -> None:
-        self.assertEqual(__version__, "1.2.0")
+        self.assertEqual(__version__, "1.2.1")
         self.assertFalse(hasattr(llm_client, "PoolStop"))
         self.assertFalse(hasattr(llm_client, "BudgetExhausted"))
         src = Path(llm_client.__file__).read_text(encoding="utf-8")
@@ -899,6 +901,195 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
         self.assertEqual(text, "hello")
         self.assertEqual(finish, "stop")
         self.assertEqual(usage, {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7})
+
+
+class TestV121ChunkedLoopback(unittest.TestCase):
+    def _start_server(self, stop_event: threading.Event):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                if self.path == "/ok":
+                    body = json.dumps({"choices": [{"message": {"content": "loopback-ok"}}]}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    return
+                if self.path == "/slow":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    chunk = b": OPENROUTER PROCESSING\r\n"
+                    frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
+                    try:
+                        while not stop_event.is_set():
+                            self.wfile.write(frame)
+                            self.wfile.flush()
+                            if stop_event.wait(0.05):
+                                break
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+                if self.path == "/drop":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b"64\r\n0123456789")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    self.close_connection = True
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.daemon_threads = True
+        thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        return srv, thread
+
+    def test_real_chunked_keepalive_breaches_timeout_s_and_falls_back(self) -> None:
+        stop_event = threading.Event()
+        srv, thread = self._start_server(stop_event)
+        try:
+            port = srv.server_address[1]
+            cfg = {
+                "schema_version": 1,
+                "defaults": {"call_timeout_s": 5, "retry_on_transient": False},
+                "providers": {
+                    "p1": {
+                        "base_url": f"http://127.0.0.1:{port}/slow",
+                        "secret_names": ["K1"],
+                        "timeout_s": 1,
+                        "retry_on_transient": False,
+                    },
+                    "p2": {
+                        "base_url": f"http://127.0.0.1:{port}/ok",
+                        "secret_names": ["K2"],
+                        "timeout_s": 5,
+                    },
+                },
+                "roles": {
+                    "r": [
+                        {"name": "s1", "model": "m1", "provider": "p1", "tier": "free"},
+                        {"name": "s2", "model": "m2", "provider": "p2", "tier": "free"},
+                    ]
+                },
+            }
+            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
+                client = LLMClient(cfg)
+                t0 = time.monotonic()
+                res = client.invoke_result("r", "hi")
+                elapsed = time.monotonic() - t0
+            self.assertEqual(res.text, "loopback-ok")
+            self.assertEqual(res.slot, "s2")
+            self.assertEqual(res.attempts[0].error_type, "ProviderDown")
+            self.assertLess(elapsed, 1.8)
+        finally:
+            stop_event.set()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2.0)
+            self.assertFalse(thread.is_alive())
+
+    def test_real_chunked_keepalive_breaches_max_wall_s_raises_wall_timeout(self) -> None:
+        stop_event = threading.Event()
+        srv, thread = self._start_server(stop_event)
+        try:
+            port = srv.server_address[1]
+            cfg = {
+                "schema_version": 1,
+                "defaults": {"call_timeout_s": 10, "retry_on_transient": True},
+                "providers": {
+                    "p1": {
+                        "base_url": f"http://127.0.0.1:{port}/slow",
+                        "secret_names": ["K1"],
+                        "timeout_s": 10,
+                    },
+                    "p2": {
+                        "base_url": f"http://127.0.0.1:{port}/ok",
+                        "secret_names": ["K2"],
+                        "timeout_s": 5,
+                    },
+                },
+                "roles": {
+                    "r": [
+                        {"name": "s1", "model": "m1", "provider": "p1", "tier": "free"},
+                        {"name": "s2", "model": "m2", "provider": "p2", "tier": "free"},
+                    ]
+                },
+            }
+            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
+                client = LLMClient(cfg, max_wall_s=0.3)
+                t0 = time.monotonic()
+                with self.assertRaises(WallTimeout) as cm:
+                    client.invoke_result("r", "hi")
+                elapsed = time.monotonic() - t0
+            self.assertEqual(len(cm.exception.attempts), 1)
+            self.assertEqual(cm.exception.attempts[0].error_type, "WallTimeout")
+            self.assertLess(elapsed, 0.8)
+        finally:
+            stop_event.set()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2.0)
+            self.assertFalse(thread.is_alive())
+
+    def test_real_chunked_incomplete_read_falls_back_as_provider_down(self) -> None:
+        stop_event = threading.Event()
+        srv, thread = self._start_server(stop_event)
+        try:
+            port = srv.server_address[1]
+            cfg = {
+                "schema_version": 1,
+                "defaults": {"call_timeout_s": 5, "retry_on_transient": False},
+                "providers": {
+                    "p1": {
+                        "base_url": f"http://127.0.0.1:{port}/drop",
+                        "secret_names": ["K1"],
+                        "timeout_s": 5,
+                        "retry_on_transient": False,
+                    },
+                    "p2": {
+                        "base_url": f"http://127.0.0.1:{port}/ok",
+                        "secret_names": ["K2"],
+                        "timeout_s": 5,
+                    },
+                },
+                "roles": {
+                    "r": [
+                        {"name": "s1", "model": "m1", "provider": "p1", "tier": "free"},
+                        {"name": "s2", "model": "m2", "provider": "p2", "tier": "free"},
+                    ]
+                },
+            }
+            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
+                client = LLMClient(cfg)
+                res = client.invoke_result("r", "hi")
+            self.assertEqual(res.text, "loopback-ok")
+            self.assertEqual(res.slot, "s2")
+            self.assertEqual(res.attempts[0].error_type, "ProviderDown")
+            self.assertIn("Net/timeout:", res.attempts[0].reason or "")
+        finally:
+            stop_event.set()
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=2.0)
+            self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":

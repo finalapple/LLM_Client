@@ -2,6 +2,17 @@
 
 All notable changes to `LLM_Client` are documented in this file.
 
+## [1.2.1] - 2026-12-09
+
+### Fixed
+- **P0: Chunked keepalive `read1()` fix in `_read_bounded()`**: Switched chunk reads from `resp.read(4096)` to `resp.read1(4096)` (when `read1` is defined on the response class/instance, falling back to `resp.read` for mocks). Prevents CPython `HTTPResponse.read(4096)` from blocking inside `readinto(bytearray(4096))` when upstream sends small (~25B) `Transfer-Encoding: chunked` keepalive frames, allowing `sock.settimeout(rem)` and `resp.close()` to enforce `timeout_s` and `max_wall_s` immediately.
+- **`http.client.HTTPException` catch in `_send_with_retry()`**: Imported `http.client` and added `http.client.HTTPException` (e.g. `IncompleteRead`) to the network exception tuple so mid-chunk disconnects convert cleanly into `ProviderDown` (or `WallTimeout` if `deadline` expired) instead of leaking raw stdlib exceptions.
+
+### Changed
+- **Version**: Bumped `__version__` to `"1.2.1"` (`schema_version` remains `1`, zero breaking API/schema changes).
+
+---
+
 ## [1.2.0] - 2026-12-08
 
 ### Fixed

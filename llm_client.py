@@ -1,4 +1,4 @@
-"""Standalone, zero-dependency, thread-safe LLM calling & failover engine (v1.1)."""
+"""Standalone, zero-dependency, thread-safe LLM calling & failover engine (v1.2)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,7 +13,11 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
+
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 4096
+_ERROR_READ_BYTES = 512
 
 ROTATE_KEY_CODES = frozenset({401, 402, 429})
 ABORT_CODES = frozenset({400, 422})
@@ -105,6 +109,9 @@ class WallTimeout(LLMClientError):
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(newurl, code, f"Redirect {code} disallowed", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
 
 
 def scrub(text: str) -> str:
@@ -271,6 +278,92 @@ def _attempt_timeout(timeout_s: float, deadline: float | None, attempts: list[At
     return min(float(timeout_s), rem)
 
 
+def _get_raw_sock(fp: Any) -> Any | None:
+    """Best-effort lookup of raw socket for deadline shrinking; None for mocks."""
+    inner = getattr(fp, "fp", None) or fp
+    raw = getattr(inner, "raw", None)
+    sock = getattr(raw, "_sock", None) if raw is not None else None
+    return sock if sock is not None and hasattr(sock, "settimeout") else None
+
+
+def _read_bounded(
+    resp: Any,
+    attempt_deadline: float,
+    wall_deadline: float | None,
+    max_bytes: int = _MAX_RESPONSE_BYTES,
+) -> bytes:
+    """Read response body in chunks under absolute attempt/wall deadlines and byte cap."""
+    chunks: list[bytes] = []
+    total = 0
+    sock = _get_raw_sock(resp)
+    while True:
+        now = time.monotonic()
+        rem = attempt_deadline - now
+        if rem <= 0:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if wall_deadline is not None and now >= wall_deadline:
+                raise WallTimeout("Exceeded max_wall_s")
+            raise TimeoutError("Exceeded attempt timeout_s")
+        if sock is not None:
+            try:
+                sock.settimeout(rem)
+            except OSError:
+                pass
+        try:
+            chunk = resp.read(_READ_CHUNK_BYTES)
+        except (TimeoutError, socket.timeout) as exc:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            if wall_deadline is not None and time.monotonic() >= wall_deadline:
+                raise WallTimeout("Exceeded max_wall_s") from exc
+            raise
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            raise ProviderDown("Response body exceeded max_bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse_chat_response(raw_bytes: bytes) -> tuple[str, str | None, dict[str, int] | None]:
+    """Decode and validate an OpenAI-compatible chat completion JSON payload."""
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except ValueError as e:
+        raise ProviderDown(f"Invalid JSON response: {scrub(str(e))}", status_code=200) from e
+
+    choices = raw.get("choices") if isinstance(raw, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise EmptyResponseError("Empty or invalid choices in response", status_code=200)
+
+    choice = choices[0]
+    msg = choice.get("message") or {}
+    if not isinstance(msg, dict):
+        msg = {}
+    finish = choice.get("finish_reason")
+    refusal = msg.get("refusal")
+    content = msg.get("content")
+    text = content if isinstance(content, str) else ""
+
+    if finish == "content_filter" or (isinstance(refusal, str) and refusal.strip()):
+        raise ContentFilteredError(f"Content filtered/refused (finish_reason={finish})", status_code=200)
+
+    if not text.strip():
+        raise EmptyResponseError(f"Empty content (finish_reason={finish})", status_code=200)
+
+    return text, finish, _parse_usage(raw.get("usage"))
+
+
 def _send_with_retry(
     opener: urllib.request.OpenerDirector,
     base_url: str,
@@ -296,49 +389,12 @@ def _send_with_retry(
         cur_timeout = _attempt_timeout(timeout_s, deadline, attempts)
         req = urllib.request.Request(base_url, data=data, headers=headers, method="POST")
         t0 = time.monotonic()
+        attempt_deadline = min(t0 + float(timeout_s), deadline) if deadline is not None else t0 + float(timeout_s)
         try:
             with opener.open(req, timeout=cur_timeout) as resp:
-                raw_bytes = resp.read()
+                raw_bytes = _read_bounded(resp, attempt_deadline, deadline)
             latency = round(time.monotonic() - t0, 4)
-            try:
-                raw = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-            except ValueError as e:
-                reason = f"Invalid JSON response: {scrub(str(e))}"
-                attempts.append(
-                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "ProviderDown", 200, reason, latency)
-                )
-                raise ProviderDown(reason, attempts=tuple(attempts), status_code=200) from e
-
-            choices = raw.get("choices") if isinstance(raw, dict) else None
-            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                reason = "Empty or invalid choices in response"
-                attempts.append(
-                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "EmptyResponseError", 200, reason, latency)
-                )
-                raise EmptyResponseError(reason, attempts=tuple(attempts), status_code=200)
-
-            choice = choices[0]
-            msg = choice.get("message") or {}
-            if not isinstance(msg, dict):
-                msg = {}
-            finish = choice.get("finish_reason")
-            refusal = msg.get("refusal")
-            content = msg.get("content")
-            text = content if isinstance(content, str) else ""
-
-            if finish == "content_filter" or (isinstance(refusal, str) and refusal.strip()):
-                reason = f"Content filtered/refused (finish_reason={finish})"
-                attempts.append(
-                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "ContentFilteredError", 200, reason, latency)
-                )
-                raise ContentFilteredError(reason, attempts=tuple(attempts), status_code=200)
-
-            if not text.strip():
-                reason = f"Empty content (finish_reason={finish})"
-                attempts.append(
-                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "EmptyResponseError", 200, reason, latency)
-                )
-                raise EmptyResponseError(reason, attempts=tuple(attempts), status_code=200)
+            text, finish, usage = _parse_chat_response(raw_bytes)
 
             attempts.append(
                 AttemptRecord(role, slot_name, provider_name, model, tier, key_index, True, None, 200, None, latency)
@@ -352,7 +408,7 @@ def _send_with_retry(
                     model=model,
                     tier=tier,
                     finish_reason=finish,
-                    usage=_parse_usage(raw.get("usage")),
+                    usage=usage,
                     latency_s=latency,
                     key_index=key_index,
                     attempts=tuple(attempts),
@@ -360,15 +416,42 @@ def _send_with_retry(
                 None,
             )
 
+        except WallTimeout as e:
+            latency = round(time.monotonic() - t0, 4)
+            attempts.append(
+                AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "WallTimeout", None, str(e), latency)
+            )
+            raise WallTimeout(str(e), attempts=tuple(attempts)) from e
+
+        except ProviderDown as e:
+            latency = round(time.monotonic() - t0, 4)
+            attempts.append(
+                AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, type(e).__name__, 200, str(e), latency)
+            )
+            raise type(e)(str(e), attempts=tuple(attempts), status_code=200) from e
+
         except urllib.error.HTTPError as e:
             latency = round(time.monotonic() - t0, 4)
             body_snip = ""
             try:
-                raw_b = e.read()
-                if raw_b:
-                    body_snip = f" | {scrub(raw_b[:300].decode('utf-8', errors='replace'))}"
+                rem = (deadline - time.monotonic()) if deadline is not None else float(timeout_s)
+                if deadline is None or rem > 0:
+                    sock = _get_raw_sock(getattr(e, "fp", None))
+                    if sock is not None:
+                        try:
+                            sock.settimeout(min(max(rem, 0.05), 2.0))
+                        except OSError:
+                            pass
+                    raw_b = e.read(_ERROR_READ_BYTES)
+                    if raw_b:
+                        body_snip = f" | {scrub(raw_b[:300].decode('utf-8', errors='replace'))}"
             except Exception:
                 pass
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
             last_code = e.code
             last_err = f"HTTP {e.code}: {scrub(e.reason or '')}{body_snip}"
 
@@ -397,6 +480,11 @@ def _send_with_retry(
 
         except (TimeoutError, socket.timeout, urllib.error.URLError) as e:
             latency = round(time.monotonic() - t0, 4)
+            if deadline is not None and time.monotonic() >= deadline:
+                attempts.append(
+                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "WallTimeout", None, "Exceeded max_wall_s", latency)
+                )
+                raise WallTimeout("Exceeded max_wall_s", attempts=tuple(attempts)) from e
             last_err = f"Net/timeout: {scrub(str(e))}"
             attempts.append(
                 AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "ProviderDown", None, last_err, latency)
@@ -449,7 +537,7 @@ def call(
     for k, v in custom_headers.items():
         if k.lower() != "authorization":
             base_headers[k] = v
-    opener = urllib.request.build_opener(_NoRedirect())
+    opener = _OPENER
     attempts: list[AttemptRecord] = []
 
     secret_names = provider_cfg.get("secret_names")

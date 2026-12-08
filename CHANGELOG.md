@@ -2,6 +2,22 @@
 
 All notable changes to `LLM_Client` are documented in this file.
 
+## [1.2.0] - 2026-12-08
+
+### Fixed
+- **P0: Absolute-deadline bounded response reading (`_read_bounded`)**: Replaced unbounded `resp.read()` with chunked `resp.read(4096)` under absolute `attempt_deadline` and `wall_deadline`, dynamically tightening raw socket `settimeout(rem)` per chunk (with graceful fallback for mocked responses) and calling `resp.close()` on expiry. Prevents 1-byte heartbeats from resetting socket inactivity timeouts and hanging past `timeout_s` / `max_wall_s`.
+- **Direct `WallTimeout` penetration**: Expiry of `wall_deadline` (during `open`, chunked read, or socket timeout) now raises `WallTimeout` directly with full `attempts` history, never triggering transient retry or slot fallback; per-attempt `timeout_s` expiry continues to raise `TimeoutError` -> `ProviderDown`.
+- **Bounded `HTTPError` read**: Capped error body reads to `e.read(512)` with `e.fp` socket timeout shrunk to `min(rem, 2.0)` (skipped if `wall_deadline` already expired) and explicit `e.close()`.
+
+### Added
+- **Response body cap (`max_bytes = 16 MiB`)**: Responses exceeding `16 MiB` are closed immediately and raise `ProviderDown` to trigger slot fallback.
+
+### Changed
+- **Minimal atomic refactor**: Extracted pure `_parse_chat_response()` from `_send_with_retry()` and promoted `_OPENER` to a module-level constant.
+- **Version**: Bumped `__version__` to `"1.2.0"` (`schema_version` remains `1`, zero breaking API/schema changes).
+
+---
+
 ## [1.1.0] - 2026-12-08
 
 ### Added

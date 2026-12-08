@@ -1,4 +1,6 @@
-# LLM_Client (`v1.0.0`)
+# LLM_Client (`v1.0.0`) — Human Guide
+
+> **面向人类开发者的接入与使用指南**；如果你是 AI Agent，请直接阅读高密度英文契约文档 [AGENTS.md](AGENTS.md)。
 
 独立、零依赖、线程安全的 Python 标准库 LLM 调用与容灾引擎（`llm_client.py`）。供各业务脚本（如 `nex-next`、翻译、总结、监控等）同进程 `import` 复用，统一处理多 Key 轮换、多槽位降级、安全预算帽与脱敏审计。
 

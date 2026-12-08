@@ -1,6 +1,6 @@
 # Implementation Plan: `LLM_Client` — Standalone Zero-Dependency LLM Calling & Failover Engine (v1.2.0)
 
-> **Spec 状态**: `CODE_REVIEW`（`v1.2.0` 绝对截止时间读取 P0 热修 + 最小原子化收口已在 `feat/v1.2-deadline-atomic` 实现并自测通过，待 Architect 复核）
+> **Spec 状态**: `DONE`（`v1.2.0` 绝对截止时间读取 P0 热修 + 最小原子化收口已通过 `CODE_REVIEW` 并合入 `main`）
 > **版本与 Schema**: 模块导出 `__version__ = "1.2.0"`；配置 `"schema_version": 1`（零破坏性变更）
 > **仓库与分支**: `/Volumes/OSX ExtNVME/code_projects/Alice-muse-antigravity/LLM_Client`，基线 `main`（`v1.1.0`），目标分支 `feat/v1.2-deadline-atomic`
 > **设计定位**: **1 份纯标准库、线程安全的 `llm_client.py` + 多套外部业务 `config.json` + 共享 `providers.json`**，作为全机器所有业务脚本（`nex-next`、QDII、字幕翻译、导读、Horizon 等）的最上游调用模块，坚持**第一性原则、奥卡姆剃刀原则、最小原子化原则**：快速、稳定、无冗余复杂度。

@@ -4,7 +4,7 @@
 
 ## 1. Current State
 - **Version / Schema**: `__version__ = "1.2.0"` | `schema_version = 1`
-- **Status**: **v1.2.0 Implemented on `feat/v1.2-deadline-atomic`** (`25/25` offline tests passing, pending `CODE_REVIEW`).
+- **Status**: **v1.2.0 Frozen & Merged on `main`** (`25/25` offline tests passing).
 - **Role**: Machine-wide, zero-dependency, thread-safe Python stdlib LLM calling & failover engine shared across downstream projects (`nex-next`, QDII, subtitle translation, reading guides, Horizon).
 - **Non-Goals (v1.2)**: No streaming (`stream`/SSE), no Tool Calling (`tools`/`tool_choice` explicitly rejected), no `surrogate` auth (`bearer` only), no runtime mutation of `config.json`.
 

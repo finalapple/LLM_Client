@@ -155,9 +155,12 @@ class TestExplicitSecrets(unittest.TestCase):
 
 class TestConfigValidationAndOverrides(unittest.TestCase):
     def test_version_and_no_legacy_symbols(self) -> None:
-        self.assertEqual(__version__, "1.0.0")
+        self.assertEqual(__version__, "1.1.0")
         self.assertFalse(hasattr(llm_client, "PoolStop"))
         self.assertFalse(hasattr(llm_client, "BudgetExhausted"))
+        src = Path(llm_client.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("surrogate", src)
+        self.assertNotIn("dynamic_credentials", src)
 
     def test_config_errors(self) -> None:
         env = {"GW_KEY": "g0", "DIR_KEY_1": "d1"}
@@ -293,7 +296,8 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         self.assertEqual(res.finish_reason, "length")
         self.assertIsNone(res.usage)
         self.assertEqual(res.slot, "dir-paid")
-        self.assertEqual(res.key_index, 1)
+        self.assertEqual(res.key_index, 0)  # p-dir cursor advanced to 1 on dir-free, 402 rotated 1 -> 0
+        self.assertEqual([a.key_index for a in res.attempts], [0, 0, 1, 1, 0])
         self.assertEqual(client.paid_calls, 1)  # 402 key rotation did NOT double-count paid_calls
         self.assertEqual(len(res.attempts), 5)
         fallbacks = [kw for ev, kw in events if ev == "slot_fallback"]
@@ -453,6 +457,237 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         self.assertEqual(client.paid_calls, 3)
         self.assertEqual(client.calls, 3)
         self.assertEqual(client.tokens, 15)
+
+
+class TestV11FreezeContracts(unittest.TestCase):
+    def test_round_robin_start_key_and_concurrency(self) -> None:
+        seen_auths: list[str] = []
+
+        def fake_open(req, timeout=90):
+            seen_auths.append(req.get_header("Authorization"))
+            return _fake_http_response({"choices": [{"message": {"content": "ok"}}]})
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = fake_open
+        cfg = {
+            "schema_version": 1,
+            "providers": {
+                "p-rr": {
+                    "base_url": "https://example.invalid/v1/chat/completions",
+                    "secret_names": ["K0", "K1", "K2"],
+                }
+            },
+            "roles": {"r": [{"name": "s0", "model": "m", "provider": "p-rr", "tier": "free"}]},
+        }
+        with (
+            mock.patch.dict(os.environ, {"K0": "sec0", "K1": "sec1", "K2": "sec2"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+        ):
+            client = LLMClient(cfg)
+            r0 = client.invoke_result("r", "hi")
+            r1 = client.invoke_result("r", "hi")
+            r2 = client.invoke_result("r", "hi")
+            r3 = client.invoke_result("r", "hi")
+        self.assertEqual([r0.key_index, r1.key_index, r2.key_index, r3.key_index], [0, 1, 2, 0])
+        self.assertEqual(seen_auths, ["Bearer sec0", "Bearer sec1", "Bearer sec2", "Bearer sec0"])
+
+        # Rotation on 429 preserves original 0-based key_index
+        opener2 = mock.MagicMock()
+        opener2.open.side_effect = [
+            _make_http_error(429, "rate"),
+            _fake_http_response({"choices": [{"message": {"content": "ok"}}]}),
+        ]
+        with (
+            mock.patch.dict(os.environ, {"K0": "sec0", "K1": "sec1", "K2": "sec2"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener2),
+        ):
+            c2 = LLMClient(cfg)
+            c2._rr_cursors["p-rr"] = 2  # start at K2, 429 wraps to K0
+            res = c2.invoke_result("r", "hi")
+        self.assertEqual(res.key_index, 0)
+        self.assertEqual([a.key_index for a in res.attempts], [2, 0])
+
+    def test_status_defaults_408_5xx_4xx_and_empty_choices(self) -> None:
+        for code in (408, 500, 522):
+            opener = mock.MagicMock()
+            opener.open.side_effect = [
+                _make_http_error(code, "transient"),
+                _fake_http_response({"choices": [{"message": {"content": "recovered"}}]}),
+            ]
+            with (
+                mock.patch.dict(os.environ, {"DIR_KEY_1": "d1"}, clear=True),
+                mock.patch("urllib.request.build_opener", return_value=opener),
+                mock.patch("llm_client.time.sleep") as sleep_mock,
+            ):
+                res = call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-dir"])
+            self.assertEqual(res.text, "recovered")
+            sleep_mock.assert_called_once_with(2)
+
+        # Unlisted 4xx (e.g. 418 / 451) -> ProviderDown fallback without retry
+        for code in (418, 451):
+            opener_4xx = mock.MagicMock()
+            opener_4xx.open.side_effect = [
+                _make_http_error(code, "client-other"),
+                _fake_http_response({"choices": [{"message": {"content": "fallback"}}]}),
+            ]
+            with (
+                mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+                mock.patch("urllib.request.build_opener", return_value=opener_4xx),
+                mock.patch("llm_client.time.sleep") as sleep_mock,
+            ):
+                client = LLMClient(_base_cfg(), max_paid_calls=1)
+                res = client.invoke_result("translate", "hi")
+            self.assertEqual(res.slot, "dir-free")
+            self.assertEqual(res.attempts[0].status_code, code)
+            sleep_mock.assert_not_called()
+
+        # choices=[] -> EmptyResponseError fallback
+        opener_empty = mock.MagicMock()
+        opener_empty.open.side_effect = [
+            _fake_http_response({"choices": []}),
+            _fake_http_response({"choices": [{"message": {"content": "ok"}}]}),
+        ]
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener_empty),
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=1)
+            res = client.invoke_result("translate", "hi")
+        self.assertEqual(res.attempts[0].error_type, "EmptyResponseError")
+        self.assertEqual(res.slot, "dir-free")
+
+    def test_role_field_and_base_url_verbatim(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_open(req, timeout=90):
+            seen_urls.append(req.full_url)
+            return _fake_http_response({"choices": [{"message": {"content": "ok"}}]})
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = fake_open
+        cfg = {
+            "schema_version": 1,
+            "providers": {
+                "p": {
+                    "base_url": "  https://example.invalid/custom/endpoint  ",
+                    "secret_names": ["K1"],
+                }
+            },
+            "roles": {"summarize": [{"name": "s0", "model": "m", "provider": "p", "tier": "free"}]},
+        }
+        with (
+            mock.patch.dict(os.environ, {"K1": "sec1"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+        ):
+            client = LLMClient(cfg)
+            res = client.invoke_result("summarize", "hi")
+            direct = call("hi", model="m", provider_cfg=cfg["providers"]["p"])
+        self.assertEqual(res.role, "summarize")
+        self.assertEqual(res.attempts[0].role, "summarize")
+        self.assertEqual(direct.role, "direct")
+        self.assertEqual(seen_urls, ["https://example.invalid/custom/endpoint", "https://example.invalid/custom/endpoint"])
+
+    def test_surrogate_removed(self) -> None:
+        cfg = {
+            "schema_version": 1,
+            "providers": {
+                "p": {"base_url": "https://example.invalid/v1/chat/completions", "auth_mode": "surrogate", "secret_names": ["K1"]}
+            },
+            "roles": {"r": [{"model": "m", "provider": "p", "tier": "free"}]},
+        }
+        with mock.patch.dict(os.environ, {"K1": "sec1"}, clear=True):
+            with self.assertRaises(ConfigError):
+                LLMClient(cfg)
+            with self.assertRaises(ConfigError):
+                call("hi", model="m", provider_cfg=cfg["providers"]["p"])
+
+    def test_custom_headers_and_validation(self) -> None:
+        seen_headers: list[dict[str, str]] = []
+
+        def fake_open(req, timeout=90):
+            seen_headers.append({k.lower(): v for k, v in req.header_items()})
+            return _fake_http_response({"choices": [{"message": {"content": "ok"}}]})
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = fake_open
+        cfg = {
+            "schema_version": 1,
+            "providers": {
+                "p": {
+                    "base_url": "https://example.invalid/v1/chat/completions",
+                    "secret_names": ["K1"],
+                    "headers": {"X-Title": "my-app", "authorization": "Bearer evil"},
+                }
+            },
+            "roles": {"r": [{"model": "m", "provider": "p", "tier": "free"}]},
+        }
+        with (
+            mock.patch.dict(os.environ, {"K1": "real-sec"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+        ):
+            client = LLMClient(cfg)
+            client.invoke("r", "hi")
+        self.assertEqual(seen_headers[0]["x-title"], "my-app")
+        self.assertEqual(seen_headers[0]["authorization"], "Bearer real-sec")
+
+        bad_cfg = {
+            "schema_version": 1,
+            "providers": {
+                "p": {
+                    "base_url": "https://example.invalid/v1/chat/completions",
+                    "secret_names": ["K1"],
+                    "headers": {"X-Bad": 123},
+                }
+            },
+            "roles": {"r": [{"model": "m", "provider": "p", "tier": "free"}]},
+        }
+        with mock.patch.dict(os.environ, {"K1": "real-sec"}, clear=True):
+            with self.assertRaises(ConfigError):
+                LLMClient(bad_cfg)
+
+    def test_usage_normalization_and_tokens(self) -> None:
+        opener = mock.MagicMock()
+        opener.open.side_effect = [
+            _fake_http_response({"choices": [{"message": {"content": "a"}}], "usage": {"input_tokens": 10, "output_tokens": 20}}),
+            _fake_http_response({"choices": [{"message": {"content": "b"}}]}),
+        ]
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=1)
+            r1 = client.invoke_result("translate", "hi")
+            r2 = client.invoke_result("translate", "hi")
+        self.assertEqual(r1.usage, {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30})
+        self.assertEqual(client.tokens, 30)
+        self.assertIsNone(r2.usage)
+
+    def test_emit_exception_isolation_and_strict_timeout_validation(self) -> None:
+        def boom_event(event, **kw):
+            raise RuntimeError("telemetry down")
+
+        opener = mock.MagicMock()
+        opener.open.return_value = _fake_http_response({"choices": [{"message": {"content": "ok"}}]})
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=1, on_event=boom_event)
+            res = client.invoke_result("translate", "hi")
+        self.assertEqual(res.text, "ok")
+
+        for bad_to in (300, 0, True):
+            cfg = _base_cfg()
+            cfg["providers"]["p-gw"]["timeout_s"] = bad_to
+            with mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True):
+                with self.assertRaises(ConfigError):
+                    LLMClient(cfg, max_paid_calls=1)
+
+        cfg_def = _base_cfg()
+        cfg_def["defaults"]["call_timeout_s"] = 181
+        with mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True):
+            with self.assertRaises(ConfigError):
+                LLMClient(cfg_def, max_paid_calls=1)
 
 
 if __name__ == "__main__":

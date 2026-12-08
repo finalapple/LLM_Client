@@ -1,10 +1,10 @@
-# LLM_Client — Maintenance Handoff (`v1.2.1`)
+# LLM_Client — Maintenance Handoff (`v1.2.2`)
 
 > **On-demand onboarding index for new maintenance sessions** (intentionally NOT named `AGENTS.md` to avoid auto-injection into unrelated contexts). Read this file first before touching code.
 
 ## 1. Current State
-- **Version / Schema**: `__version__ = "1.2.1"` | `schema_version = 1`
-- **Status**: **v1.2.1 Frozen & Merged on `main`** (`28/28` offline tests passing, including real loopback `HTTPServer` chunked socket tests).
+- **Version / Schema**: `__version__ = "1.2.2"` | `schema_version = 1`
+- **Status**: **v1.2.2 Frozen & Merged on `main`** (`29/29` offline tests passing, including real loopback `HTTPServer` chunked socket tests and mid-read `ConnectionResetError` regression test).
 - **Role**: Machine-wide, zero-dependency, thread-safe Python stdlib LLM calling & failover engine shared across downstream projects (`nex-next`, QDII, subtitle translation, reading guides, Horizon).
 - **Non-Goals (v1.2)**: No streaming (`stream`/SSE), no Tool Calling (`tools`/`tool_choice` explicitly rejected), no `surrogate` auth (`bearer` only), no runtime mutation of `config.json`.
 
@@ -35,6 +35,7 @@ Expected: `28/28 OK` in `< 3s` (works inside strict sandboxes where `~/.config/a
 5. **Ephemeral trials**: Test new keys via `os.environ`; test new providers/models via `LLMClient(config, providers=..., roles=...)` in-memory overrides.
 
 ## 5. Next Steps / Roadmap
+- [x] **[P0 Bug — v1.2.2 Fixed]** Mid-read `ConnectionResetError` / `ssl.SSLError` leak: `_send_with_retry()` (`llm_client.py:487`) now catches `(OSError, http.client.HTTPException)` uniformly, preserving `WallTimeout` penetration and transient retry -> `ProviderDown` fallback (`29/29` tests OK).
 - [x] **[P0 Bug — v1.2.1 Fixed]** Chunked small-frame keepalive hang & `IncompleteRead` leak: `_read_bounded()` now uses `read1(4096)` (with `MagicMock`-safe fallback to `read`), `_send_with_retry()` catches `http.client.HTTPException`, and 3 real loopback `HTTPServer` chunked tests verify `timeout_s`, `max_wall_s`, and `IncompleteRead`.
 - [x] **[P0 Bug — v1.2.0 Fixed]** `resp.read()` in `_send_with_retry` has no absolute deadline: replaced with `_read_bounded` (`4096B` chunks, dynamic raw socket `settimeout`, `16 MiB` cap, direct `WallTimeout` penetration), bounded `HTTPError.read(512)`, and slow-heartbeat unit tests.
 - [x] Merge `feat/v1.0-llm-client` into `main` (v1.1.0 freeze).

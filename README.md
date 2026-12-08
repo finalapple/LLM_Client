@@ -1,4 +1,4 @@
-# LLM_Client (`v1.2.1`) — Human Guide
+# LLM_Client (`v1.2.2`) — Human Guide
 
 > **面向人类开发者的接入与使用指南**；如果你是 AI Agent，请直接阅读高密度英文契约文档 [INTEGRATION.md](INTEGRATION.md)。
 
@@ -186,7 +186,7 @@ res = client.invoke_slot(client.iter_slots("translate")[0], "Hello")
 | `EmptyResponseError` | `choices` 为空或返回空白内容 | 继承 `ProviderDown`，自动切槽 |
 | `CapHit` / `WallTimeout` | 命中 `call_cap` / `max_paid_calls` / `max_wall_s`（含流式慢心跳绝对超时穿透） | 立即中止，不切槽 |
 
-> **v1.2 边界与防护**：仅支持 `bearer` 鉴权，不支持流式输出（`stream`）与 Tool Calling（配置或调用期传入 `tools`/`tool_choice` 会立即报错）；`on_event` 回调异常会被安全隔离；响应读取采用绝对截止时间 `read1(4096)` 分块有界读取（`16 MiB` 上限 + `512B` 错误体上限），并捕获 `http.client.HTTPException` 断流异常，彻底杜绝 chunked 慢心跳挂死。
+> **v1.2 边界与防护**：仅支持 `bearer` 鉴权，不支持流式输出（`stream`）与 Tool Calling（配置或调用期传入 `tools`/`tool_choice` 会立即报错）；`on_event` 回调异常会被安全隔离；响应读取采用绝对截止时间 `read1(4096)` 分块有界读取（`16 MiB` 上限 + `512B` 错误体上限），并统一捕获 `(OSError, http.client.HTTPException)`（含 `ConnectionResetError`、`BrokenPipeError`、`ssl.SSLError`、`TimeoutError`、`URLError`、`IncompleteRead` 等瞬时网络/断流异常），彻底杜绝 chunked 慢心跳挂死与读体断连穿透。
 
 ---
 

@@ -1,11 +1,11 @@
-# LLM_Client (`v1.0.0`) — Agent Integration Spec
+# LLM_Client (`v1.1.0`) — Agent Integration Spec
 
 > Machine-oriented contract for coding agents integrating `llm_client.py` into downstream Python projects. Human guide: `README.md`.
 
 ## 1. Core Invariants
-- **Module**: `llm_client.py` (`__version__ == "1.0.0"`), pure Python stdlib (`dataclasses`, `json`, `os`, `pathlib`, `re`, `socket`, `threading`, `time`, `typing`, `urllib.*`). Lazy `import dynamic_credentials` only when `auth_mode == "surrogate"`.
+- **Module**: `llm_client.py` (`__version__ == "1.1.0"`), pure Python stdlib (`dataclasses`, `json`, `os`, `pathlib`, `re`, `socket`, `threading`, `time`, `typing`, `urllib.*`).
 - **Zero hardcoding**: No built-in models, URLs, vendors, gateway names, or default config paths. Callers own their project `config/*.json`.
-- **v1.0 Non-Goals**: No streaming (`stream`/SSE). No tool calling (`tools`/`tool_choice` in `defaults.params`, `slot.params`, or runtime `params` raises `ConfigError` at init or `ValueError` at call time).
+- **v1.1 Non-Goals**: No streaming (`stream`/SSE). No `surrogate` auth (`bearer` only). No tool calling (`tools`/`tool_choice` in `defaults.params`, `slot.params`, or runtime `params` raises `ConfigError` at init or `ValueError` at call time).
 
 ## 2. Downstream Integration
 - Import via `sys.path` / `PYTHONPATH` pointing to `LLM_Client/`, or vendor `llm_client.py` directly.
@@ -18,11 +18,11 @@
   - `providers`: `providers_file` < `config["providers"]` < `LLMClient(..., providers=...)` (shallow merge per provider name).
   - `roles`: `config["roles"]` < `LLMClient(..., roles=...)` (replace per role name).
 - **`providers.<name>`**:
-  - `base_url`: required non-empty `str`.
-  - `auth_mode`: `"bearer"` (default) | `"surrogate"`.
-  - `secret_names`: required non-empty `list[str]` when `auth_mode == "bearer"`.
-  - `credential_name`: required non-empty `str` when `auth_mode == "surrogate"`.
-  - `timeout_s`: optional `int` clamped to `[1, 180]`. Fallback chain: `provider.timeout_s` -> `defaults.call_timeout_s` -> `$LLM_CALL_TIMEOUT_S` -> `$NEX_CALL_TIMEOUT_S` -> `90`.
+  - `base_url`: required non-empty `str` (exact endpoint URL; `.strip()` only, no path concatenation).
+  - `auth_mode`: optional `str`, `"bearer"` only (default `"bearer"`; any other value raises `ConfigError`).
+  - `secret_names`: required non-empty `list[str]`.
+  - `headers`: optional plaintext `dict[str, str]` (non-empty keys/values validated at init/call; placed above `Content-Type` and below `Authorization: Bearer ...`, never overrides `Authorization`).
+  - `timeout_s`: optional `int` strictly in `[1, 180]` (non-int/`bool`/out-of-range raises `ConfigError`; no silent clamp). Fallback chain: `provider.timeout_s` -> `defaults.call_timeout_s` -> `$LLM_CALL_TIMEOUT_S` -> `$NEX_CALL_TIMEOUT_S` -> `90`.
   - `retry_on_transient`: optional `bool` (default `True`). Set `False` for gateways that already retry internally.
 - **`roles.<role>`**: Non-empty `list` of slot dicts tried in array order:
   - `model`: required non-empty `str`.
@@ -43,14 +43,14 @@ load_secrets(secret_names: list[str], path: str | Path | None = None) -> list[st
 ```python
 @dataclass(frozen=True)
 class AttemptRecord:
-    slot: str; provider: str; model: str; tier: str; key_index: int | None
+    role: str; slot: str; provider: str; model: str; tier: str; key_index: int | None
     ok: bool; error_type: str | None; status_code: int | None
     reason: str | None; latency_s: float
 
 @dataclass(frozen=True)
 class CallResult:
-    text: str; slot: str; provider: str; model: str; tier: str
-    finish_reason: str | None; usage: dict[str, int] | None  # None if absent
+    text: str; role: str; slot: str; provider: str; model: str; tier: str
+    finish_reason: str | None; usage: dict[str, int] | None  # normalized; None if absent
     latency_s: float; key_index: int | None; attempts: tuple[AttemptRecord, ...]
 
 @dataclass(frozen=True)
@@ -66,7 +66,9 @@ class SlotHandle:
   - `invoke(role, prompt=None, *, system=None, messages=None, params=None) -> str` (wraps `invoke_result`, sets `self.last_result`).
   - `iter_slots(role) -> list[SlotHandle]` (filters `tier == "paid"` when `free_only=True`).
   - `invoke_slot(handle, prompt=None, *, system=None, messages=None, params=None) -> CallResult`.
-  - `call(prompt=None, *, model, provider_cfg, system=None, messages=None, params=None, timeout_s=90, secrets_path=None, ...) -> CallResult`.
+  - `call(prompt=None, *, model, provider_cfg, system=None, messages=None, params=None, timeout_s=90, secrets_path=None, role="direct", start_key_index=0, ...) -> CallResult`.
+  - **Round-robin key start**: `LLMClient` tracks per-provider `_rr_cursors` under `self._lock`, passing `start_key_index` to `call()`. `key_index` always records the original 0-based index in `secrets`.
+  - **Usage normalization**: Maps `input_tokens`->`prompt_tokens`, `output_tokens`->`completion_tokens`, auto-sums `total_tokens` if missing when both exist; preserves other int keys; returns `None` when absent.
   - Input rule: exactly one of `prompt` or non-empty `messages` must be passed (`ValueError` otherwise). `system` prepends `{"role": "system", "content": system}` when `messages` is used.
 - **Utilities**: `scrub(text: str) -> str` redacts `Bearer ...`, `AIza...`, and credential key-value pairs.
 
@@ -75,12 +77,12 @@ All exceptions inherit `LLMClientError` and carry `.attempts: tuple[AttemptRecor
 - **`ConfigError`**: invalid schema/config, missing keys, missing `max_paid_calls`, relative `providers_file` with `dict` config, `tools`/`tool_choice` in config.
 - **`BadRequestError` (`400`, `422`)**: abort immediately; no key rotation, no slot fallback.
 - **Key rotation (`401`, `402`, `429`)**: rotate immediately to next bearer key (`no sleep`, `paid_calls` counted once per slot attempt); if all keys fail -> `ProviderDown` -> slot fallback.
-- **`ProviderDown` (`403`, `404`, non-JSON, all-keys-exhausted)**: immediate slot fallback (`no key rotation`, `no retry`); `status_code` recorded on `AttemptRecord` and `slot_fallback` event.
+- **`ProviderDown` (unlisted `4xx` e.g. `403`/`404`/`418`/`451`, non-JSON, all-keys-exhausted)**: immediate slot fallback (`no key rotation`, `no retry`); `status_code` recorded on `AttemptRecord` and `slot_fallback` event.
 - **`ContentFilteredError(ProviderDown)`**: `finish_reason == "content_filter"` or non-empty `message.refusal` -> slot fallback.
-- **`EmptyResponseError(ProviderDown)`**: empty/whitespace `content` -> slot fallback. (`finish_reason == "length"` with non-empty `content` returns normally).
-- **Transient (`502`, `503`, `504`, `TimeoutError`, `socket.timeout`, `URLError`)**: if `retry_on_transient=True`, sleep `2s` and retry once on same key (aborts with `WallTimeout` if `remaining_wall_s <= 2.0`); if `False`, immediate `ProviderDown` -> slot fallback.
+- **`EmptyResponseError(ProviderDown)`**: empty/non-list `choices` or empty/whitespace `content` -> slot fallback. (`finish_reason == "length"` with non-empty `content` returns normally).
+- **Transient (`408`, any `5xx` `500..599`, `TimeoutError`, `socket.timeout`, `URLError`)**: if `retry_on_transient=True`, sleep `2s` and retry once on same key (aborts with `WallTimeout` if `remaining_wall_s <= 2.0`); if `False`, immediate `ProviderDown` -> slot fallback.
 - **`CapHit` / `WallTimeout`**: atomic pre-call guard under `threading.Lock`; abort immediately, no slot fallback. Attempt HTTP timeout = `min(provider_timeout_s, remaining_wall_s)`.
 
 ## 7. Events & Verification
-- `on_event(event_name, **kw)`: emits `call_start(role, slot, provider, model, tier)`, `call_end(role, slot, ok, tokens|error)`, `slot_fallback(role, from_slot, status_code, reason)`.
+- `on_event(event_name, **kw)`: emits `call_start(role, slot, provider, model, tier)`, `call_end(role, slot, ok, tokens|error)`, `slot_fallback(role, from_slot, status_code, reason)`. `emit()` swallows callback exceptions (`try ... except Exception: pass`).
 - Offline test suite: `python3 -m unittest discover -s tests -v`.

@@ -1,4 +1,4 @@
-"""Standalone, zero-dependency, thread-safe LLM calling & failover engine (v1.0)."""
+"""Standalone, zero-dependency, thread-safe LLM calling & failover engine (v1.1)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,20 +11,18 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.error
-import urllib.parse
 import urllib.request
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 ROTATE_KEY_CODES = frozenset({401, 402, 429})
 ABORT_CODES = frozenset({400, 422})
-FALLBACK_CODES = frozenset({403, 404})
-RETRY_CODES = frozenset({502, 503, 504})
 _FORBIDDEN_PARAMS = frozenset({"tools", "tool_choice"})
 
 
 @dataclass(frozen=True)
 class AttemptRecord:
+    role: str
     slot: str
     provider: str
     model: str
@@ -40,6 +38,7 @@ class AttemptRecord:
 @dataclass(frozen=True)
 class CallResult:
     text: str
+    role: str
     slot: str
     provider: str
     model: str
@@ -210,20 +209,40 @@ def _build_messages(
     ]
 
 
+def _validate_timeout(raw: Any, ctx: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ConfigError(f"Invalid {ctx}: {raw!r} (must be int in 1..180)")
+    if not (1 <= raw <= 180):
+        raise ConfigError(f"Out-of-range {ctx}: {raw} (must be in 1..180)")
+    return raw
+
+
 def _resolve_timeout(pcfg: dict[str, Any], defaults: dict[str, Any]) -> int:
-    raw = (
-        pcfg.get("timeout_s")
-        if pcfg.get("timeout_s") is not None
-        else defaults.get("call_timeout_s")
-        or os.environ.get("LLM_CALL_TIMEOUT_S")
-        or os.environ.get("NEX_CALL_TIMEOUT_S")
-        or 90
-    )
-    try:
-        val = int(raw)
-    except (TypeError, ValueError) as e:
-        raise ConfigError(f"Invalid timeout_s: {raw}") from e
-    return min(max(val, 1), 180)
+    if pcfg.get("timeout_s") is not None:
+        return _validate_timeout(pcfg["timeout_s"], "provider.timeout_s")
+    if defaults.get("call_timeout_s") is not None:
+        return _validate_timeout(defaults["call_timeout_s"], "defaults.call_timeout_s")
+    env_raw = os.environ.get("LLM_CALL_TIMEOUT_S") or os.environ.get("NEX_CALL_TIMEOUT_S")
+    if env_raw:
+        try:
+            val = int(env_raw)
+        except ValueError as e:
+            raise ConfigError(f"Invalid env timeout: {env_raw!r}") from e
+        return _validate_timeout(val, "env_timeout_s")
+    return 90
+
+
+def _validate_headers(raw_headers: Any, ctx: str) -> dict[str, str]:
+    if raw_headers is None:
+        return {}
+    if not isinstance(raw_headers, dict):
+        raise ConfigError(f"{ctx}.headers must be a dict")
+    clean: dict[str, str] = {}
+    for k, v in raw_headers.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+            raise ConfigError(f"{ctx}.headers keys and values must be non-empty strings")
+        clean[k] = v
+    return clean
 
 
 def _parse_usage(raw_usage: Any) -> dict[str, int] | None:
@@ -234,6 +253,12 @@ def _parse_usage(raw_usage: Any) -> dict[str, int] | None:
         for k, v in raw_usage.items()
         if isinstance(v, (int, float)) and not isinstance(v, bool)
     }
+    if "prompt_tokens" not in parsed and "input_tokens" in parsed:
+        parsed["prompt_tokens"] = parsed.pop("input_tokens")
+    if "completion_tokens" not in parsed and "output_tokens" in parsed:
+        parsed["completion_tokens"] = parsed.pop("output_tokens")
+    if "total_tokens" not in parsed and "prompt_tokens" in parsed and "completion_tokens" in parsed:
+        parsed["total_tokens"] = parsed["prompt_tokens"] + parsed["completion_tokens"]
     return parsed or None
 
 
@@ -254,6 +279,7 @@ def _send_with_retry(
     timeout_s: float,
     retry_on_transient: bool,
     deadline: float | None,
+    role: str,
     slot_name: str,
     provider_name: str,
     model: str,
@@ -279,12 +305,22 @@ def _send_with_retry(
             except ValueError as e:
                 reason = f"Invalid JSON response: {scrub(str(e))}"
                 attempts.append(
-                    AttemptRecord(slot_name, provider_name, model, tier, key_index, False, "ProviderDown", 200, reason, latency)
+                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "ProviderDown", 200, reason, latency)
                 )
                 raise ProviderDown(reason, attempts=tuple(attempts), status_code=200) from e
 
-            choice = (raw.get("choices") or [{}])[0]
+            choices = raw.get("choices") if isinstance(raw, dict) else None
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                reason = "Empty or invalid choices in response"
+                attempts.append(
+                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "EmptyResponseError", 200, reason, latency)
+                )
+                raise EmptyResponseError(reason, attempts=tuple(attempts), status_code=200)
+
+            choice = choices[0]
             msg = choice.get("message") or {}
+            if not isinstance(msg, dict):
+                msg = {}
             finish = choice.get("finish_reason")
             refusal = msg.get("refusal")
             content = msg.get("content")
@@ -293,23 +329,24 @@ def _send_with_retry(
             if finish == "content_filter" or (isinstance(refusal, str) and refusal.strip()):
                 reason = f"Content filtered/refused (finish_reason={finish})"
                 attempts.append(
-                    AttemptRecord(slot_name, provider_name, model, tier, key_index, False, "ContentFilteredError", 200, reason, latency)
+                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "ContentFilteredError", 200, reason, latency)
                 )
                 raise ContentFilteredError(reason, attempts=tuple(attempts), status_code=200)
 
             if not text.strip():
                 reason = f"Empty content (finish_reason={finish})"
                 attempts.append(
-                    AttemptRecord(slot_name, provider_name, model, tier, key_index, False, "EmptyResponseError", 200, reason, latency)
+                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "EmptyResponseError", 200, reason, latency)
                 )
                 raise EmptyResponseError(reason, attempts=tuple(attempts), status_code=200)
 
             attempts.append(
-                AttemptRecord(slot_name, provider_name, model, tier, key_index, True, None, 200, None, latency)
+                AttemptRecord(role, slot_name, provider_name, model, tier, key_index, True, None, 200, None, latency)
             )
             return (
                 CallResult(
                     text=text,
+                    role=role,
                     slot=slot_name,
                     provider=provider_name,
                     model=model,
@@ -337,26 +374,21 @@ def _send_with_retry(
 
             if e.code in ABORT_CODES:
                 attempts.append(
-                    AttemptRecord(slot_name, provider_name, model, tier, key_index, False, "BadRequestError", e.code, last_err, latency)
+                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "BadRequestError", e.code, last_err, latency)
                 )
                 raise BadRequestError(last_err, attempts=tuple(attempts), status_code=e.code) from e
 
             if key_index is not None and e.code in ROTATE_KEY_CODES:
                 attempts.append(
-                    AttemptRecord(slot_name, provider_name, model, tier, key_index, False, "RotateKey", e.code, last_err, latency)
+                    AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "RotateKey", e.code, last_err, latency)
                 )
                 return None, last_err
 
-            if e.code in FALLBACK_CODES:
-                attempts.append(
-                    AttemptRecord(slot_name, provider_name, model, tier, key_index, False, "ProviderDown", e.code, last_err, latency)
-                )
-                raise ProviderDown(last_err, attempts=tuple(attempts), status_code=e.code) from e
-
             attempts.append(
-                AttemptRecord(slot_name, provider_name, model, tier, key_index, False, "ProviderDown", e.code, last_err, latency)
+                AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "ProviderDown", e.code, last_err, latency)
             )
-            if e.code in RETRY_CODES and retry_on_transient and attempt == 0:
+            is_transient = e.code == 408 or (500 <= e.code < 600)
+            if is_transient and retry_on_transient and attempt == 0:
                 if deadline is not None and (deadline - time.monotonic()) <= 2.0:
                     raise WallTimeout("Insufficient wall time for transient retry", attempts=tuple(attempts)) from e
                 time.sleep(2)
@@ -367,7 +399,7 @@ def _send_with_retry(
             latency = round(time.monotonic() - t0, 4)
             last_err = f"Net/timeout: {scrub(str(e))}"
             attempts.append(
-                AttemptRecord(slot_name, provider_name, model, tier, key_index, False, "ProviderDown", None, last_err, latency)
+                AttemptRecord(role, slot_name, provider_name, model, tier, key_index, False, "ProviderDown", None, last_err, latency)
             )
             if retry_on_transient and attempt == 0:
                 if deadline is not None and (deadline - time.monotonic()) <= 2.0:
@@ -392,6 +424,8 @@ def call(
     slot_name: str = "direct",
     provider_name: str = "direct",
     tier: str = "free",
+    role: str = "direct",
+    start_key_index: int = 0,
     deadline: float | None = None,
 ) -> CallResult:
     """Stateless OpenAI-compatible chat completion call with explicit key rotation."""
@@ -399,8 +433,11 @@ def call(
     if not base_url:
         raise ProviderDown("Missing provider base_url")
     auth_mode = str(provider_cfg.get("auth_mode") or "bearer")
+    if auth_mode != "bearer":
+        raise ConfigError(f"Unsupported auth_mode: {auth_mode!r}")
     retry_on_transient = bool(provider_cfg.get("retry_on_transient", True))
     clean_params = _validate_params(params, "call", runtime=True)
+    custom_headers = _validate_headers(provider_cfg.get("headers"), provider_name)
     msgs = _build_messages(prompt, system, messages)
 
     body: dict[str, Any] = {"model": model, "messages": msgs}
@@ -408,68 +445,47 @@ def call(
         if v is not None:
             body[k] = v
     data = json.dumps(body).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
+    base_headers: dict[str, str] = {"Content-Type": "application/json"}
+    for k, v in custom_headers.items():
+        if k.lower() != "authorization":
+            base_headers[k] = v
     opener = urllib.request.build_opener(_NoRedirect())
     attempts: list[AttemptRecord] = []
 
-    if auth_mode == "bearer":
-        secret_names = provider_cfg.get("secret_names")
-        if not isinstance(secret_names, list) or not secret_names:
-            raise ProviderDown(f"Missing secret_names for provider {provider_name}")
-        secrets = load_secrets([str(s) for s in secret_names], path=secrets_path)
-        if not secrets:
-            raise ProviderDown(f"No secrets resolved for {secret_names}")
-        last_err = ""
-        for idx, sec in enumerate(secrets):
-            hdrs = {**headers, "Authorization": f"Bearer {sec}"}
-            res, rot_err = _send_with_retry(
-                opener,
-                base_url,
-                data,
-                hdrs,
-                timeout_s,
-                retry_on_transient,
-                deadline,
-                slot_name,
-                provider_name,
-                model,
-                tier,
-                idx,
-                attempts,
-            )
-            if res is not None:
-                return res
-            last_err = rot_err or last_err
-        last_code = attempts[-1].status_code if attempts else None
-        raise ProviderDown(last_err, attempts=tuple(attempts), status_code=last_code)
-
-    if auth_mode == "surrogate":
-        import dynamic_credentials  # type: ignore
-
-        host = urllib.parse.urlparse(base_url).hostname or ""
-        req_tmp = urllib.request.Request(base_url, data=data, headers=headers, method="POST")
-        dynamic_credentials.add_surrogate_to_request(
-            req_tmp, str(provider_cfg.get("credential_name") or ""), allowed_hosts=[host]
-        )
-        res, _ = _send_with_retry(
+    secret_names = provider_cfg.get("secret_names")
+    if not isinstance(secret_names, list) or not secret_names:
+        raise ProviderDown(f"Missing secret_names for provider {provider_name}")
+    secrets = load_secrets([str(s) for s in secret_names], path=secrets_path)
+    if not secrets:
+        raise ProviderDown(f"No secrets resolved for {secret_names}")
+    n_sec = len(secrets)
+    start = start_key_index % n_sec
+    last_err = ""
+    for offset in range(n_sec):
+        idx = (start + offset) % n_sec
+        sec = secrets[idx]
+        hdrs = {**base_headers, "Authorization": f"Bearer {sec}"}
+        res, rot_err = _send_with_retry(
             opener,
             base_url,
             data,
-            dict(req_tmp.headers),
+            hdrs,
             timeout_s,
             retry_on_transient,
             deadline,
+            role,
             slot_name,
             provider_name,
             model,
             tier,
-            None,
+            idx,
             attempts,
         )
-        assert res is not None
-        return res
-
-    raise ProviderDown(f"Unsupported auth_mode: {auth_mode}")
+        if res is not None:
+            return res
+        last_err = rot_err or last_err
+    last_code = attempts[-1].status_code if attempts else None
+    raise ProviderDown(last_err, attempts=tuple(attempts), status_code=last_code)
 
 
 def _load_json_file(path: Path, label: str) -> dict[str, Any]:
@@ -479,8 +495,9 @@ def _load_json_file(path: Path, label: str) -> dict[str, Any]:
         raise ConfigError(f"Failed to load {label} from {path}: {e}") from e
     if not isinstance(data, dict):
         raise ConfigError(f"{label} must be a JSON object")
-    if data.get("schema_version", 1) != 1:
-        raise ConfigError(f"Unsupported schema_version in {label}: {data.get('schema_version')}")
+    sv = data.get("schema_version", 1)
+    if isinstance(sv, bool) or sv != 1:
+        raise ConfigError(f"Unsupported schema_version in {label}: {sv}")
     return data
 
 
@@ -519,8 +536,9 @@ class LLMClient:
             cfg = _load_json_file(cfg_path, "config")
         elif isinstance(config, dict):
             cfg = dict(config)
-            if cfg.get("schema_version", 1) != 1:
-                raise ConfigError(f"Unsupported schema_version: {cfg.get('schema_version')}")
+            sv = cfg.get("schema_version", 1)
+            if isinstance(sv, bool) or sv != 1:
+                raise ConfigError(f"Unsupported schema_version: {sv}")
         else:
             raise ConfigError("config must be a file path or dict")
 
@@ -558,6 +576,8 @@ class LLMClient:
         defaults = cfg.get("defaults") or {}
         if not isinstance(defaults, dict):
             raise ConfigError("defaults must be a dict")
+        if defaults.get("call_timeout_s") is not None:
+            _validate_timeout(defaults["call_timeout_s"], "defaults.call_timeout_s")
         _validate_params(defaults.get("params"), "defaults")
 
         raw_roles = cfg.get("roles") or {}
@@ -621,21 +641,20 @@ class LLMClient:
             if not str(pcfg.get("base_url") or "").strip():
                 raise ConfigError(f"Missing base_url for provider {pname!r}")
             auth_mode = str(pcfg.get("auth_mode") or "bearer")
-            if auth_mode not in ("bearer", "surrogate"):
+            if auth_mode != "bearer":
                 raise ConfigError(f"Unsupported auth_mode {auth_mode!r} for provider {pname!r}")
+            _validate_headers(pcfg.get("headers"), f"providers.{pname}")
             _resolve_timeout(pcfg, defaults)
-            if auth_mode == "bearer":
-                snames = pcfg.get("secret_names")
-                if not isinstance(snames, list) or not snames or not all(isinstance(x, str) and x for x in snames):
-                    raise ConfigError(f"Provider {pname!r} requires non-empty secret_names list")
-                if not load_secrets(snames, path=self.secrets_path):
-                    raise ConfigError(f"No secrets resolved for provider {pname!r} ({snames})")
-            elif not str(pcfg.get("credential_name") or "").strip():
-                raise ConfigError(f"Provider {pname!r} requires non-empty credential_name")
+            snames = pcfg.get("secret_names")
+            if not isinstance(snames, list) or not snames or not all(isinstance(x, str) and x for x in snames):
+                raise ConfigError(f"Provider {pname!r} requires non-empty secret_names list")
+            if not load_secrets(snames, path=self.secrets_path):
+                raise ConfigError(f"No secrets resolved for provider {pname!r} ({snames})")
 
         self._providers = merged_providers
         self._defaults = defaults
         self._lock = threading.Lock()
+        self._rr_cursors: dict[str, int] = {}
         self.calls = 0
         self.paid_calls = 0
         self.tokens = 0
@@ -644,7 +663,10 @@ class LLMClient:
 
     def emit(self, event: str, **kw: Any) -> None:
         if self._on_event is not None:
-            self._on_event(event, **kw)
+            try:
+                self._on_event(event, **kw)
+            except Exception:
+                pass
 
     def _deadline(self) -> float | None:
         return (self.t0 + self.max_wall_s) if self.max_wall_s is not None else None
@@ -697,6 +719,8 @@ class LLMClient:
             self.calls += 1
             if is_paid:
                 self.paid_calls += 1
+            start_key_index = self._rr_cursors.get(handle.provider, 0)
+            self._rr_cursors[handle.provider] = start_key_index + 1
 
         self.emit(
             "call_start",
@@ -719,6 +743,8 @@ class LLMClient:
                 slot_name=handle.name,
                 provider_name=handle.provider,
                 tier=handle.tier,
+                role=handle.role,
+                start_key_index=start_key_index,
                 deadline=self._deadline(),
             )
             tok = int((res.usage or {}).get("total_tokens") or 0)
@@ -758,6 +784,7 @@ class LLMClient:
                     combined = tuple(all_attempts) + res.attempts
                     return CallResult(
                         text=res.text,
+                        role=res.role,
                         slot=res.slot,
                         provider=res.provider,
                         model=res.model,

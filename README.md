@@ -1,4 +1,4 @@
-# LLM_Client (`v1.0.0`) — Human Guide
+# LLM_Client (`v1.1.0`) — Human Guide
 
 > **面向人类开发者的接入与使用指南**；如果你是 AI Agent，请直接阅读高密度英文契约文档 [INTEGRATION.md](INTEGRATION.md)。
 
@@ -45,6 +45,7 @@
       "base_url": "https://example.invalid/v1/chat/completions",
       "auth_mode": "bearer",
       "secret_names": ["DIRECT_A_KEY_1", "DIRECT_A_KEY_2"],
+      "headers": { "X-Title": "your-app-name" },
       "timeout_s": 90,
       "retry_on_transient": true
     }
@@ -85,8 +86,11 @@
 
 关键规则：
 - **`providers_file` 路径基准**：当 `config` 传入文件路径时，相对路径按 `config_path.parent` 解析（与当前工作目录无关）；若 `config` 直接传 `dict`，则禁止使用相对 `providers_file`（会抛 `ConfigError`）。
+- **`base_url` 与 `headers`**：`base_url` 需填完整端点 URL（仅做 `.strip()`，不做路径拼接）；`headers` 可选明文非敏感自定义头（不覆盖 `Authorization`）。
+- **多 Key Round-Robin**：同一 provider 配置多个 `secret_names` 时，每次槽位调用自动轮转起始 Key，均匀分摊额度与限流。
+- **`timeout_s` 严格校验**：`timeout_s` 与 `defaults.call_timeout_s` 必须为 `[1, 180]` 整数，越界直接抛 `ConfigError`。
 - **`roles`**：每个角色是一个**非空有序数组**，按数组顺序依次尝试降级；每个槽位必须指定 `model`、`provider` 和 `tier`（`"free"` 或 `"paid"`）。
-- **`retry_on_transient`**：`502`/`503`/`504`/网络超时时是否同 Key 重试 1 次（等待 2s，默认 `true`）；对接内部已做重试的网关建议设为 `false`。
+- **`retry_on_transient`**：`408` / `5xx` / 网络超时时是否同 Key 重试 1 次（等待 2s，默认 `true`）；对接内部已做重试的网关建议设为 `false`。
 - **Fail-Closed 付费帽**：只要启用了任何 `tier == "paid"` 的槽位且未传 `free_only=True`，`LLMClient(...)` **必须**显式传入 `max_paid_calls`（如 `max_paid_calls=0` 或 `max_paid_calls=10`），否则构造期直接抛 `ConfigError`。
 
 ---
@@ -174,14 +178,14 @@ res = client.invoke_slot(client.iter_slots("translate")[0], "Hello")
 
 | 异常 | 触发场景 | 行为 |
 | :--- | :--- | :--- |
-| `ConfigError` | 配置非法、缺 Key、未传 `max_paid_calls`、相对 `providers_file` 配 dict | `__init__` 立即阻断 |
+| `ConfigError` | 配置非法、缺 Key、未传 `max_paid_calls`、`timeout_s` 超界、相对 `providers_file` 配 dict | `__init__` 立即阻断 |
 | `BadRequestError` | HTTP `400` / `422` | 立即中止，不换 Key、不切槽 |
-| `ProviderDown` | `403`/`404`、`502`/`503`/`504`/超时、非 JSON、同厂 Key 全挂（`401`/`402`/`429` 会先秒切 Key） | 自动切下一槽位；全挂后上抛 |
+| `ProviderDown` | `408`/`5xx`/超时、未列 `4xx`、非 JSON、同厂 Key 全挂（`401`/`402`/`429` 秒切 Key） | 自动切下一槽位；全挂后上抛 |
 | `ContentFilteredError` | `finish_reason == "content_filter"` 或 `message.refusal` 非空 | 继承 `ProviderDown`，自动切槽 |
-| `EmptyResponseError` | 返回空白内容 | 继承 `ProviderDown`，自动切槽 |
+| `EmptyResponseError` | `choices` 为空或返回空白内容 | 继承 `ProviderDown`，自动切槽 |
 | `CapHit` / `WallTimeout` | 命中 `call_cap` / `max_paid_calls` / `max_wall_s` | 立即中止，不切槽 |
 
-> **v1.0 边界**：不支持流式输出（`stream`）与 Tool Calling（配置或调用期传入 `tools`/`tool_choice` 会立即报错）。
+> **v1.1 边界**：仅支持 `bearer` 鉴权，不支持流式输出（`stream`）与 Tool Calling（配置或调用期传入 `tools`/`tool_choice` 会立即报错）；`on_event` 回调异常会被安全隔离。
 
 ---
 

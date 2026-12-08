@@ -136,6 +136,22 @@ class TestExplicitSecrets(unittest.TestCase):
             with mock.patch.dict(os.environ, {"NEX_SECRETS_FILE": str(nex_f)}, clear=True):
                 self.assertEqual(load_secrets(["K1"]), ["from-nex"])
 
+    def test_env_only_skips_disk_and_permission_error_handled(self) -> None:
+        # When all secret_names are in os.environ, filesystem must not be touched
+        with (
+            mock.patch.dict(os.environ, {"K1": "v1", "K2": "v2"}, clear=True),
+            mock.patch.object(Path, "is_file", side_effect=AssertionError("disk access forbidden")),
+        ):
+            self.assertEqual(load_secrets(["K1", "K2"]), ["v1", "v2"])
+
+        # When fallback secrets.md raises PermissionError, env keys still succeed and missing keys don't crash
+        with (
+            mock.patch.dict(os.environ, {"K1": "v1"}, clear=True),
+            mock.patch.object(Path, "is_file", side_effect=PermissionError("sandbox denied")),
+        ):
+            self.assertEqual(load_secrets(["K1", "K2"]), ["v1"])
+            self.assertEqual(load_secrets(["MISSING"]), [])
+
 
 class TestConfigValidationAndOverrides(unittest.TestCase):
     def test_version_and_no_legacy_symbols(self) -> None:
@@ -283,6 +299,35 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         fallbacks = [kw for ev, kw in events if ev == "slot_fallback"]
         self.assertEqual(fallbacks[0]["status_code"], 403)
         self.assertEqual(fallbacks[1]["status_code"], 429)
+
+    def test_404_and_non_json_fallback(self) -> None:
+        events: list[tuple[str, dict]] = []
+        non_json_resp = mock.MagicMock()
+        non_json_resp.read.return_value = b"<html>bad gateway</html>"
+        non_json_resp.__enter__.return_value = non_json_resp
+        non_json_resp.__exit__.return_value = False
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = [
+            _make_http_error(404, "model withdrawn"),
+            non_json_resp,
+            _fake_http_response({"choices": [{"message": {"content": "ok-404-json"}}]}),
+        ]
+        env = {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch("urllib.request.build_opener", return_value=opener),
+            mock.patch("llm_client.time.sleep") as sleep_mock,
+        ):
+            client = LLMClient(_base_cfg(), max_paid_calls=1, on_event=lambda ev, **kw: events.append((ev, kw)))
+            res = client.invoke_result("translate", "hi")
+
+        sleep_mock.assert_not_called()
+        self.assertEqual(res.text, "ok-404-json")
+        self.assertEqual(res.attempts[0].status_code, 404)
+        self.assertEqual(res.attempts[1].error_type, "ProviderDown")
+        fallbacks = [kw for ev, kw in events if ev == "slot_fallback"]
+        self.assertEqual(fallbacks[0]["status_code"], 404)
 
     def test_content_filter_refusal_and_empty_fallback(self) -> None:
         opener = mock.MagicMock()

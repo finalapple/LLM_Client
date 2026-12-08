@@ -133,29 +133,43 @@ def load_secrets(secret_names: list[str], path: str | Path | None = None) -> lis
     if not secret_names:
         return []
 
-    wanted = {name for name in secret_names if name}
+    env_vals: dict[str, str] = {}
+    missing: set[str] = set()
+    for name in secret_names:
+        if not name:
+            continue
+        val = (os.environ.get(name) or "").strip()
+        if val:
+            env_vals[name] = val
+        else:
+            missing.add(name)
+
     file_map: dict[str, str] = {}
-    sec_path = _resolve_secrets_path(path)
-    if wanted and sec_path.is_file():
-        pat = re.compile(r"^\s*(?:export\s+)?([A-Za-z0-9._-]+)\s*=\s*(.+?)\s*$")
-        for line in sec_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            m = pat.match(line)
-            if not m:
-                continue
-            k, raw = m.group(1), m.group(2).strip()
-            if k not in wanted or k in file_map:
-                continue
-            if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
-                raw = raw[1:-1].strip()
-            if raw:
-                file_map[k] = raw
+    if missing:
+        sec_path = _resolve_secrets_path(path)
+        try:
+            if sec_path.is_file():
+                pat = re.compile(r"^\s*(?:export\s+)?([A-Za-z0-9._-]+)\s*=\s*(.+?)\s*$")
+                for line in sec_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    m = pat.match(line)
+                    if not m:
+                        continue
+                    k, raw = m.group(1), m.group(2).strip()
+                    if k not in missing or k in file_map:
+                        continue
+                    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+                        raw = raw[1:-1].strip()
+                    if raw:
+                        file_map[k] = raw
+        except OSError:
+            pass
 
     seen: set[str] = set()
     result: list[str] = []
     for name in secret_names:
         if not name:
             continue
-        val = (os.environ.get(name) or "").strip() or file_map.get(name, "")
+        val = env_vals.get(name) or file_map.get(name, "")
         if val and val not in seen:
             seen.add(val)
             result.append(val)

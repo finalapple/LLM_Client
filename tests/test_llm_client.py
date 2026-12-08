@@ -313,8 +313,9 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
 
     def test_404_and_non_json_fallback(self) -> None:
         events: list[tuple[str, dict]] = []
+        non_json_buf = io.BytesIO(b"<html>bad gateway</html>")
         non_json_resp = mock.MagicMock()
-        non_json_resp.read.return_value = b"<html>bad gateway</html>"
+        non_json_resp.read.side_effect = non_json_buf.read
         non_json_resp.__enter__.return_value = non_json_resp
         non_json_resp.__exit__.return_value = False
 
@@ -337,6 +338,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         self.assertEqual(res.text, "ok-404-json")
         self.assertEqual(res.attempts[0].status_code, 404)
         self.assertEqual(res.attempts[1].error_type, "ProviderDown")
+        self.assertIn("Invalid JSON", res.attempts[1].reason or "")
         fallbacks = [kw for ev, kw in events if ev == "slot_fallback"]
         self.assertEqual(fallbacks[0]["status_code"], 404)
 

@@ -85,13 +85,14 @@
 ```
 
 关键规则：
+- **`defaults`**：顶层可选字典，包含 `call_timeout_s`（全局兜底超时，严格 `[1, 180]` 整数）与 `params`（全局默认请求体参数，不可含 `tools`/`tool_choice`）。
 - **`providers_file` 路径基准**：当 `config` 传入文件路径时，相对路径按 `config_path.parent` 解析（与当前工作目录无关）；若 `config` 直接传 `dict`，则禁止使用相对 `providers_file`（会抛 `ConfigError`）。
-- **`base_url` 与 `headers`**：`base_url` 需填完整端点 URL（仅做 `.strip()`，不做路径拼接）；`headers` 可选明文非敏感自定义头（不覆盖 `Authorization`）。
+- **`base_url`、`auth_mode` 与 `headers`**：`base_url` 须填完整端点 URL（含 `/chat/completions` 等完整路径，仅做 `.strip()` 不做路径拼接，勿直接填仅到 `/v1` 的前缀）；`auth_mode` 可选且仅支持 `"bearer"`（预留未来扩展点）；`headers` 可选明文非敏感自定义头（不覆盖 `Authorization`）。
 - **多 Key Round-Robin**：同一 provider 配置多个 `secret_names` 时，每次槽位调用自动轮转起始 Key，均匀分摊额度与限流。
 - **`timeout_s` 严格校验**：`timeout_s` 与 `defaults.call_timeout_s` 必须为 `[1, 180]` 整数，越界直接抛 `ConfigError`。
 - **`roles`**：每个角色是一个**非空有序数组**，按数组顺序依次尝试降级；每个槽位必须指定 `model`、`provider` 和 `tier`（`"free"` 或 `"paid"`）。
 - **`retry_on_transient`**：`408` / `5xx` / 网络超时时是否同 Key 重试 1 次（等待 2s，默认 `true`）；对接内部已做重试的网关建议设为 `false`。
-- **Fail-Closed 付费帽**：只要启用了任何 `tier == "paid"` 的槽位且未传 `free_only=True`，`LLMClient(...)` **必须**显式传入 `max_paid_calls`（如 `max_paid_calls=0` 或 `max_paid_calls=10`），否则构造期直接抛 `ConfigError`。
+- **预算作用域与 Fail-Closed 付费帽**：`max_wall_s` 为 **client 生命周期总墙钟预算**（构造时起算，跨多次调用共享）；`call_cap` 与 `max_paid_calls` 按**已发出的槽位尝试次数（`invoke_slot`）**原子计数（不含同槽换 Key 与 transient 重试）。启用任何 `tier == "paid"` 槽位且未传 `free_only=True` 时，必须显式传入 `max_paid_calls`（如 `0` 或 `N`），否则构造期直接抛 `ConfigError`。
 
 ---
 

@@ -17,9 +17,12 @@
 - **Merge precedence** (in-memory only):
   - `providers`: `providers_file` < `config["providers"]` < `LLMClient(..., providers=...)` (shallow merge per provider name).
   - `roles`: `config["roles"]` < `LLMClient(..., roles=...)` (replace per role name).
+- **`defaults`** (optional `dict`):
+  - `call_timeout_s`: optional `int` strictly in `[1, 180]` (fallback timeout when a provider omits `timeout_s`; non-int/`bool`/out-of-range raises `ConfigError`).
+  - `params`: optional `dict` of default request body parameters applied to all slots before `slot.params` and runtime `params` (must not contain `tools`/`tool_choice`).
 - **`providers.<name>`**:
-  - `base_url`: required non-empty `str` (exact endpoint URL; `.strip()` only, no path concatenation).
-  - `auth_mode`: optional `str`, `"bearer"` only (default `"bearer"`; any other value raises `ConfigError`).
+  - `base_url`: required non-empty `str` (exact full endpoint URL including path such as `/chat/completions`; `.strip()` only, no path concatenation — do not pass a `/v1`-only prefix).
+  - `auth_mode`: optional `str`, `"bearer"` only (default `"bearer"`, kept as an explicit extension point for future auth schemes; any other value raises `ConfigError`).
   - `secret_names`: required non-empty `list[str]`.
   - `headers`: optional plaintext `dict[str, str]` (non-empty keys/values validated at init/call; placed above `Content-Type` and below `Authorization: Bearer ...`, never overrides `Authorization`).
   - `timeout_s`: optional `int` strictly in `[1, 180]` (non-int/`bool`/out-of-range raises `ConfigError`; no silent clamp). Fallback chain: `provider.timeout_s` -> `defaults.call_timeout_s` -> `$LLM_CALL_TIMEOUT_S` -> `$NEX_CALL_TIMEOUT_S` -> `90`.
@@ -60,13 +63,16 @@ class SlotHandle:
 - **`LLMClient.__init__(config, *, providers=None, roles=None, free_only=False, call_cap=None, max_paid_calls=None, max_wall_s=None, on_event=None, secrets_path=None)`**:
   - Validates full config upfront -> `ConfigError`.
   - **Fail-closed paid cap**: If `not free_only` and any enabled slot has `tier == "paid"`, `max_paid_calls` must be provided (e.g. `0` or `N`), else `ConfigError`.
+  - **Budget scopes & counting semantics**:
+    - `max_wall_s`: **client-lifetime total wall-clock budget** starting at `__init__` (`self.t0 = time.monotonic()`), shared across all `invoke`/`invoke_slot` calls on this client instance (per-request HTTP timeout is `min(provider_timeout_s, remaining_wall_s)`).
+    - `call_cap` & `max_paid_calls`: count **issued slot attempts** (`invoke_slot` calls), atomically checked and incremented pre-call under `self._lock`; does **not** double-count intra-slot key rotations (`401`/`402`/`429`) or transient retries.
   - Only validates providers referenced by enabled slots (`free_only=True` skips paid-only providers).
 - **Invocation methods**:
   - `invoke_result(role, prompt=None, *, system=None, messages=None, params=None) -> CallResult` (thread-safe; preferred).
   - `invoke(role, prompt=None, *, system=None, messages=None, params=None) -> str` (wraps `invoke_result`, sets `self.last_result`).
   - `iter_slots(role) -> list[SlotHandle]` (filters `tier == "paid"` when `free_only=True`).
   - `invoke_slot(handle, prompt=None, *, system=None, messages=None, params=None) -> CallResult`.
-  - `call(prompt=None, *, model, provider_cfg, system=None, messages=None, params=None, timeout_s=90, secrets_path=None, role="direct", start_key_index=0, ...) -> CallResult`.
+  - `call(prompt=None, *, model, provider_cfg, system=None, messages=None, params=None, timeout_s=90, secrets_path=None, role="direct", start_key_index=0, ...) -> CallResult` (low-level stateless primitive; `provider_cfg` uses the exact same dict schema as `providers.<name>` in Section 3: `base_url`, `secret_names`, optional `auth_mode`, `headers`, `timeout_s`, `retry_on_transient`).
   - **Round-robin key start**: `LLMClient` tracks per-provider `_rr_cursors` under `self._lock`, passing `start_key_index` to `call()`. `key_index` always records the original 0-based index in `secrets`.
   - **Usage normalization**: Maps `input_tokens`->`prompt_tokens`, `output_tokens`->`completion_tokens`, auto-sums `total_tokens` if missing when both exist; preserves other int keys; returns `None` when absent.
   - Input rule: exactly one of `prompt` or non-empty `messages` must be passed (`ValueError` otherwise). `system` prepends `{"role": "system", "content": system}` when `messages` is used.

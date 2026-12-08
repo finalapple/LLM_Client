@@ -164,7 +164,7 @@ class TestExplicitSecrets(unittest.TestCase):
 
 class TestConfigValidationAndOverrides(unittest.TestCase):
     def test_version_and_no_legacy_symbols(self) -> None:
-        self.assertEqual(__version__, "1.2.1")
+        self.assertEqual(__version__, "1.2.2")
         self.assertFalse(hasattr(llm_client, "PoolStop"))
         self.assertFalse(hasattr(llm_client, "BudgetExhausted"))
         src = Path(llm_client.__file__).read_text(encoding="utf-8")
@@ -1090,6 +1090,66 @@ class TestV121ChunkedLoopback(unittest.TestCase):
             srv.server_close()
             thread.join(timeout=2.0)
             self.assertFalse(thread.is_alive())
+
+    def test_mid_read_connection_reset_retry_fallback_and_wall_timeout(self) -> None:
+        class _ResetResp:
+            def __init__(self, delay_s: float = 0.0) -> None:
+                self.delay_s = delay_s
+                self.closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args) -> bool:
+                return False
+
+            def read1(self, n: int = -1) -> bytes:
+                if self.delay_s > 0:
+                    time.sleep(self.delay_s)
+                raise ConnectionResetError(54, "Connection reset by peer")
+
+            def close(self) -> None:
+                self.closed = True
+
+        cfg = _base_cfg()
+        cfg["providers"]["p-gw"]["retry_on_transient"] = True
+        env = {"GW_KEY": "k1", "DIR_KEY_1": "k2", "DIR_KEY_2": "k3"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            client = LLMClient(cfg, max_paid_calls=5)
+            with mock.patch("llm_client.time.sleep") as sleep_mock, mock.patch.object(
+                llm_client._OPENER,
+                "open",
+                side_effect=[
+                    _ResetResp(),
+                    _ResetResp(),
+                    _fake_http_response({"choices": [{"message": {"content": "recovered-after-reset"}}]}),
+                ],
+            ):
+                res = client.invoke_result("translate", "hi")
+
+        self.assertEqual(res.text, "recovered-after-reset")
+        self.assertEqual(res.slot, "dir-free")
+        self.assertEqual(len(res.attempts), 3)
+        self.assertEqual(res.attempts[0].error_type, "ProviderDown")
+        self.assertEqual(res.attempts[1].error_type, "ProviderDown")
+        self.assertTrue(res.attempts[2].ok)
+        sleep_mock.assert_called_once_with(2)
+
+        with mock.patch.dict(os.environ, env, clear=True):
+            client = LLMClient(cfg, max_paid_calls=5, max_wall_s=0.02)
+            with mock.patch.object(
+                llm_client._OPENER,
+                "open",
+                side_effect=[
+                    _ResetResp(delay_s=0.05),
+                    _fake_http_response({"choices": [{"message": {"content": "should-not-fallback"}}]}),
+                ],
+            ):
+                with self.assertRaises(WallTimeout) as ctx:
+                    client.invoke_result("translate", "hi")
+
+        self.assertEqual(len(ctx.exception.attempts), 1)
+        self.assertEqual(ctx.exception.attempts[0].error_type, "WallTimeout")
 
 
 if __name__ == "__main__":

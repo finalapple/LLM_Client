@@ -14,7 +14,7 @@ from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _READ_CHUNK_BYTES = 4096
@@ -484,7 +484,7 @@ def _send_with_retry(
                 continue
             raise ProviderDown(last_err, attempts=tuple(attempts), status_code=e.code) from e
 
-        except (TimeoutError, socket.timeout, urllib.error.URLError, http.client.HTTPException) as e:
+        except (OSError, http.client.HTTPException) as e:
             latency = round(time.monotonic() - t0, 4)
             if deadline is not None and time.monotonic() >= deadline:
                 attempts.append(

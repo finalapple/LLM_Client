@@ -2,7 +2,17 @@
 
 All notable changes to `LLM_Client` are documented in this file.
 
-## [1.2.1] - 2026-12-09
+## [1.2.2] - 2026-12-09
+
+### Fixed
+- **P0: Unified `OSError` catch in `_send_with_retry()`**: Simplified the network exception tuple in `_send_with_retry()` (`llm_client.py:487`) to `except (OSError, http.client.HTTPException) as e:`. Covers `ConnectionResetError`, `ConnectionError`, `BrokenPipeError`, `ConnectionAbortedError`, `ssl.SSLError`, `TimeoutError`, `socket.timeout`, and `urllib.error.URLError` during mid-read socket/TLS disconnects (preserving `WallTimeout` penetration on `deadline` expiry and transient retry -> `ProviderDown` slot fallback).
+
+### Changed
+- **Version**: Bumped `__version__` to `"1.2.2"` (`schema_version` remains `1`, zero breaking API/schema changes).
+
+---
+
+## [1.2.1] - 2026-12-08
 
 ### Fixed
 - **P0: Chunked keepalive `read1()` fix in `_read_bounded()`**: Switched chunk reads from `resp.read(4096)` to `resp.read1(4096)` (when `read1` is defined on the response class/instance, falling back to `resp.read` for mocks). Prevents CPython `HTTPResponse.read(4096)` from blocking inside `readinto(bytearray(4096))` when upstream sends small (~25B) `Transfer-Encoding: chunked` keepalive frames, allowing `sock.settimeout(rem)` and `resp.close()` to enforce `timeout_s` and `max_wall_s` immediately.

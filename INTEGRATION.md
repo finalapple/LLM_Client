@@ -1,9 +1,9 @@
-# LLM_Client (`v1.2.1`) — Agent Integration Spec
+# LLM_Client (`v1.2.2`) — Agent Integration Spec
 
 > Machine-oriented contract for coding agents integrating `llm_client.py` into downstream Python projects. Human guide: `README.md`.
 
 ## 1. Core Invariants
-- **Module**: `llm_client.py` (`__version__ == "1.2.1"`), pure Python stdlib (`dataclasses`, `http.client`, `json`, `os`, `pathlib`, `re`, `socket`, `threading`, `time`, `typing`, `urllib.*`).
+- **Module**: `llm_client.py` (`__version__ == "1.2.2"`), pure Python stdlib (`dataclasses`, `http.client`, `json`, `os`, `pathlib`, `re`, `socket`, `threading`, `time`, `typing`, `urllib.*`).
 - **Zero hardcoding**: No built-in models, URLs, vendors, gateway names, or default config paths. Callers own their project `config/*.json`.
 - **v1.2 Non-Goals**: No streaming (`stream`/SSE). No `surrogate` auth (`bearer` only). No tool calling (`tools`/`tool_choice` in `defaults.params`, `slot.params`, or runtime `params` raises `ConfigError` at init or `ValueError` at call time).
 
@@ -86,7 +86,7 @@ All exceptions inherit `LLMClientError` and carry `.attempts: tuple[AttemptRecor
 - **`ProviderDown` (unlisted `4xx` e.g. `403`/`404`/`418`/`451`, non-JSON, `>16 MiB` response body, all-keys-exhausted)**: immediate slot fallback (`no key rotation`, `no retry`); `status_code` recorded on `AttemptRecord` and `slot_fallback` event. Error bodies are capped at `512B` (`e.read(512)` with socket timeout `<= 2.0s`).
 - **`ContentFilteredError(ProviderDown)`**: `finish_reason == "content_filter"` or non-empty `message.refusal` -> slot fallback.
 - **`EmptyResponseError(ProviderDown)`**: empty/non-list `choices` or empty/whitespace `content` -> slot fallback. (`finish_reason == "length"` with non-empty `content` returns normally).
-- **Transient (`408`, any `5xx` `500..599`, `TimeoutError`, `socket.timeout`, `URLError`, `http.client.HTTPException`)**: if `retry_on_transient=True`, sleep `2s` and retry once on same key (aborts with `WallTimeout` if `remaining_wall_s <= 2.0`); if `False`, immediate `ProviderDown` -> slot fallback. Response bodies are read via `read1(4096)` (with `read()` fallback) under absolute `attempt_deadline` / `wall_deadline` (per-chunk socket `settimeout(rem)`), preventing chunked small-frame keepalive hangs and `IncompleteRead` leaks.
+- **Transient (`408`, any `5xx` `500..599`, `OSError` incl. `ConnectionError` / `ConnectionResetError` / `BrokenPipeError` / `ssl.SSLError` / `TimeoutError` / `socket.timeout` / `URLError`, and `http.client.HTTPException`)**: if `retry_on_transient=True`, sleep `2s` and retry once on same key (aborts with `WallTimeout` if `remaining_wall_s <= 2.0`); if `False`, immediate `ProviderDown` -> slot fallback. Response bodies are read via `read1(4096)` (with `read()` fallback) under absolute `attempt_deadline` / `wall_deadline` (per-chunk socket `settimeout(rem)`), preventing chunked small-frame keepalive hangs, `IncompleteRead`, and mid-read `ConnectionResetError` / TLS disconnect leaks.
 - **`CapHit` / `WallTimeout`**: atomic pre-call guard under `threading.Lock`, or `wall_deadline` expiry during open/read; abort immediately, no retry, no slot fallback. Attempt HTTP timeout = `min(provider_timeout_s, remaining_wall_s)`.
 
 ## 7. Events & Verification

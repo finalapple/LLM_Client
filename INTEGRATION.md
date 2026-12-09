@@ -5,7 +5,7 @@
 ## 1. Core Invariants
 - **Module**: `llm_client.py` (`__version__ == "1.3.0"`), pure Python stdlib (`collections`, `dataclasses`, `errno`, `fcntl`, `hashlib`, `http.client`, `itertools`, `json`, `os`, `pathlib`, `random`, `re`, `socket`, `tempfile`, `threading`, `time`, `typing`, `urllib.*`).
 - **Zero hardcoding**: No built-in models, URLs, vendors, gateway names, or default config paths. Callers own their project `config/*.json`.
-- **v1.2 Non-Goals**: No streaming (`stream`/SSE). No `surrogate` auth (`bearer` only). No tool calling (`tools`/`tool_choice` in `defaults.params`, `slot.params`, or runtime `params` raises `ConfigError` at init or `ValueError` at call time).
+- **v1.3 Non-Goals**: No streaming (`stream`/SSE). No `surrogate` auth (`bearer` only). No tool calling (`tools`/`tool_choice` in `defaults.params`, `slot.params`, or runtime `params` raises `ConfigError` at init or `ValueError` at call time).
 
 ## 2. Downstream Integration
 - Import via `sys.path` / `PYTHONPATH` pointing to `LLM_Client/`, or vendor `llm_client.py` directly.
@@ -92,5 +92,5 @@ All exceptions inherit `LLMClientError` and carry `.attempts: tuple[AttemptRecor
 - **`CapHit` / `WallTimeout`**: atomic pre-call guard under `threading.Lock`, or `wall_deadline` expiry during open/read; abort immediately, no retry, no slot fallback. Attempt HTTP timeout = `min(provider_timeout_s, remaining_wall_s)`.
 
 ## 7. Events & Verification
-- `on_event(event_name, **kw)`: emits `call_start(role, slot, provider, model, tier)`, `call_end(role, slot, ok, tokens|error)`, `slot_fallback(role, from_slot, status_code, reason)`. `emit()` swallows callback exceptions (`try ... except Exception: pass`).
+- `on_event(event_name, **kw)`: emits `slot_wait(role, slot, waited_s)` (when concurrency wait `> 0.1s`), `call_start(role, slot, provider, model, tier)`, `call_end(role, slot, tier, ok, latency_s, tokens|error)`, `slot_fallback(role, from_slot, status_code, reason)`. `emit()` swallows callback exceptions (`try ... except Exception: pass`).
 - Offline test suite: `python3 -m unittest discover -s tests -v`.

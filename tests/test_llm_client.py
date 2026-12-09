@@ -164,7 +164,7 @@ class TestExplicitSecrets(unittest.TestCase):
 
 class TestConfigValidationAndOverrides(unittest.TestCase):
     def test_version_and_no_legacy_symbols(self) -> None:
-        self.assertEqual(__version__, "1.2.2")
+        self.assertEqual(__version__, "1.3.0")
         self.assertFalse(hasattr(llm_client, "PoolStop"))
         self.assertFalse(hasattr(llm_client, "BudgetExhausted"))
         src = Path(llm_client.__file__).read_text(encoding="utf-8")
@@ -1150,6 +1150,208 @@ class TestV121ChunkedLoopback(unittest.TestCase):
 
         self.assertEqual(len(ctx.exception.attempts), 1)
         self.assertEqual(ctx.exception.attempts[0].error_type, "WallTimeout")
+
+
+class TestV13ConcurrencyControl(unittest.TestCase):
+    def test_max_concurrency_config_validation(self) -> None:
+        base_cfg = {
+            "schema_version": 1,
+            "providers": {
+                "p1": {
+                    "base_url": "https://p1.example/v1/chat/completions",
+                    "secret_names": ["K1"],
+                }
+            },
+            "roles": {
+                "r": [{"name": "s1", "model": "m1", "provider": "p1", "tier": "free"}]
+            },
+        }
+        with mock.patch.dict(os.environ, {"K1": "secret-1"}, clear=True):
+            for bad in (0, -1, True, "2"):
+                cfg_slot = json.loads(json.dumps(base_cfg))
+                cfg_slot["roles"]["r"][0]["max_concurrency"] = bad
+                with self.assertRaises(ConfigError):
+                    LLMClient(cfg_slot)
+
+                cfg_prov = json.loads(json.dumps(base_cfg))
+                cfg_prov["providers"]["p1"]["max_concurrency"] = bad
+                with self.assertRaises(ConfigError):
+                    LLMClient(cfg_prov)
+
+    def test_slot_concurrency_fifo_events_and_no_fallback_on_wall_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as lock_dir:
+            cfg = {
+                "schema_version": 1,
+                "providers": {
+                    "p1": {
+                        "base_url": "https://p1.example/v1/chat/completions",
+                        "secret_names": ["K1"],
+                        "max_concurrency": 2,
+                    }
+                },
+                "roles": {
+                    "r": [
+                        {
+                            "name": "s_free",
+                            "model": "m1",
+                            "provider": "p1",
+                            "tier": "free",
+                            "max_concurrency": 1,
+                        },
+                        {
+                            "name": "s_paid",
+                            "model": "m2",
+                            "provider": "p1",
+                            "tier": "paid",
+                        },
+                    ]
+                },
+            }
+            events: list[tuple[str, dict]] = []
+            in_flight = 0
+            peak_in_flight = 0
+            order: list[int] = []
+            guard = threading.Lock()
+
+            def fake_open(req, timeout=None):
+                nonlocal in_flight, peak_in_flight
+                with guard:
+                    in_flight += 1
+                    peak_in_flight = max(peak_in_flight, in_flight)
+                    payload = json.loads(req.data.decode("utf-8"))
+                    order.append(int(payload["messages"][0]["content"]))
+                time.sleep(0.14)
+                with guard:
+                    in_flight -= 1
+                return _fake_http_response(
+                    {"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 5}}
+                )
+
+            with mock.patch.dict(os.environ, {"K1": "sec-fifo", "LLM_LOCK_DIR": lock_dir}, clear=True):
+                client = LLMClient(
+                    cfg,
+                    max_paid_calls=2,
+                    on_event=lambda ev, **kw: events.append((ev, kw)),
+                )
+                with mock.patch.object(llm_client._OPENER, "open", side_effect=fake_open):
+                    results: list[str] = []
+
+                    def worker(idx: int) -> None:
+                        results.append(client.invoke("r", str(idx)))
+
+                    threads = []
+                    for i in range(3):
+                        t = threading.Thread(target=worker, args=(i,))
+                        t.start()
+                        threads.append(t)
+                        time.sleep(0.02)
+                    for t in threads:
+                        t.join(timeout=5)
+
+            self.assertEqual(len(results), 3)
+            self.assertEqual(peak_in_flight, 1)
+            self.assertEqual(order, [0, 1, 2])
+            self.assertEqual(client.calls, 3)
+            self.assertEqual(client.paid_calls, 0)
+            wait_events = [kw for ev, kw in events if ev == "slot_wait"]
+            self.assertGreaterEqual(len(wait_events), 1)
+            self.assertTrue(all(kw["waited_s"] > 0.1 for kw in wait_events))
+            end_events = [kw for ev, kw in events if ev == "call_end"]
+            self.assertEqual(len(end_events), 3)
+            for kw in end_events:
+                self.assertIn("latency_s", kw)
+                self.assertEqual(kw["tier"], "free")
+
+            # WallTimeout while queued: must not fallback to paid slot or consume calls/paid_calls
+            with mock.patch.dict(os.environ, {"K1": "sec-timeout", "LLM_LOCK_DIR": lock_dir}, clear=True):
+                client_t = LLMClient(cfg, max_paid_calls=2, max_wall_s=0.12)
+                errs: list[Exception] = []
+
+                def slow_open(req, timeout=None):
+                    time.sleep(0.25)
+                    return _fake_http_response({"choices": [{"message": {"content": "ok"}}]})
+
+                with mock.patch.object(llm_client._OPENER, "open", side_effect=slow_open):
+                    def run_one() -> None:
+                        try:
+                            client_t.invoke_result("r", "hello")
+                        except Exception as e:
+                            errs.append(e)
+
+                    t1 = threading.Thread(target=run_one)
+                    t2 = threading.Thread(target=run_one)
+                    t1.start()
+                    time.sleep(0.02)
+                    t2.start()
+                    t1.join(timeout=5)
+                    t2.join(timeout=5)
+
+                self.assertEqual(client_t.paid_calls, 0)
+                self.assertEqual(client_t.calls, 1)
+                self.assertEqual(len(errs), 2)
+                self.assertTrue(all(isinstance(e, WallTimeout) for e in errs))
+
+    def test_cross_process_flock_and_secret_hash_isolation(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as lock_dir:
+            base_url = "https://p1.example/v1/chat/completions"
+            # Different resolved secrets must map to different lock prefixes
+            k_a = llm_client._concurrency_key_prefix(base_url, ["secret-A"], "m1")
+            k_b = llm_client._concurrency_key_prefix(base_url, ["secret-B"], "m1")
+            self.assertNotEqual(k_a, k_b)
+            self.assertTrue(k_a.startswith("s_"))
+
+            # Hold the cross-process lock in a child process for 0.25s
+            child_code = (
+                "import os, sys, time\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import llm_client\n"
+                "k = llm_client._concurrency_key_prefix(sys.argv[2], ['shared-sec'], 'm1')\n"
+                "fd = llm_client._acquire_permit(k, 1, None)\n"
+                "print('LOCKED', flush=True)\n"
+                "time.sleep(0.25)\n"
+                "llm_client._release_permit(k, fd)\n"
+            )
+            env = {"LLM_LOCK_DIR": lock_dir, "K1": "shared-sec"}
+            llm_dir = str(Path(llm_client.__file__).resolve().parent)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", child_code, llm_dir, base_url],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={**os.environ, **env},
+            )
+            try:
+                assert proc.stdout is not None
+                line = proc.stdout.readline().strip()
+                self.assertEqual(line, "LOCKED")
+                cfg = {
+                    "schema_version": 1,
+                    "providers": {"p1": {"base_url": base_url, "secret_names": ["K1"]}},
+                    "roles": {"r": [{"name": "s1", "model": "m1", "provider": "p1", "tier": "free", "max_concurrency": 1}]},
+                }
+                events: list[tuple[str, dict]] = []
+                with mock.patch.dict(os.environ, env, clear=True):
+                    client = LLMClient(cfg, on_event=lambda ev, **kw: events.append((ev, kw)))
+                    with mock.patch.object(
+                        llm_client._OPENER,
+                        "open",
+                        return_value=_fake_http_response({"choices": [{"message": {"content": "after-child"}}]}),
+                    ):
+                        t0 = time.monotonic()
+                        res = client.invoke("r", "hi")
+                        elapsed = time.monotonic() - t0
+                self.assertEqual(res, "after-child")
+                self.assertGreaterEqual(elapsed, 0.15)
+                self.assertTrue(any(ev == "slot_wait" for ev, _ in events))
+            finally:
+                proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":

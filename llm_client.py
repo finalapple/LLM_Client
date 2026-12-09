@@ -1,20 +1,27 @@
 """Standalone, zero-dependency, thread-safe LLM calling & failover engine (v1.2)."""
 from __future__ import annotations
 
+import collections
 from dataclasses import dataclass
+import errno
+import fcntl
+import hashlib
 import http.client
+import itertools
 import json
 import os
 from pathlib import Path
+import random
 import re
 import socket
+import tempfile
 import threading
 import time
 from typing import Any, Callable
 import urllib.error
 import urllib.request
 
-__version__ = "1.2.2"
+__version__ = "1.3.0"
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _READ_CHUNK_BYTES = 4096
@@ -223,6 +230,112 @@ def _validate_timeout(raw: Any, ctx: str) -> int:
     if not (1 <= raw <= 180):
         raise ConfigError(f"Out-of-range {ctx}: {raw} (must be in 1..180)")
     return raw
+
+
+def _validate_max_concurrency(raw: Any, ctx: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ConfigError(f"Invalid max_concurrency in {ctx}: {raw!r} (must be positive int)")
+    return raw
+
+
+_CONCURRENCY_GUARD = threading.Lock()
+_CONCURRENCY_QUEUES: dict[str, tuple[threading.Condition, collections.deque[int]]] = {}
+_TICKET_SEQ = itertools.count(1)
+
+
+def _get_concurrency_queue(key_prefix: str) -> tuple[threading.Condition, collections.deque[int]]:
+    with _CONCURRENCY_GUARD:
+        entry = _CONCURRENCY_QUEUES.get(key_prefix)
+        if entry is None:
+            entry = (threading.Condition(), collections.deque())
+            _CONCURRENCY_QUEUES[key_prefix] = entry
+        return entry
+
+
+def _resolve_lock_dir() -> Path:
+    raw = os.environ.get("LLM_LOCK_DIR")
+    lock_dir = Path(raw) if raw else (Path(tempfile.gettempdir()) / "llm_client_locks")
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(lock_dir, 0o700)
+    except OSError:
+        pass
+    return lock_dir
+
+
+def _concurrency_key_prefix(
+    base_url: str,
+    resolved_secrets: list[str],
+    model: str | None = None,
+) -> str:
+    secret_part = ",".join(sorted(resolved_secrets))
+    if model is None:
+        raw = f"{base_url}|{secret_part}"
+        return f"p_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
+    raw = f"{base_url}|{secret_part}|{model}"
+    return f"s_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
+
+
+def _acquire_permit(key_prefix: str, limit: int, deadline: float | None) -> int:
+    """Acquire an in-process FIFO + cross-process flock permit within deadline."""
+    cond, waiters = _get_concurrency_queue(key_prefix)
+    ticket = next(_TICKET_SEQ)
+    lock_dir = _resolve_lock_dir()
+    with cond:
+        waiters.append(ticket)
+        try:
+            retries = 0
+            while True:
+                while waiters[0] != ticket:
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise WallTimeout("Exceeded max_wall_s while waiting for concurrency slot")
+                        cond.wait(timeout=rem)
+                    else:
+                        cond.wait()
+
+                for idx in range(limit):
+                    lock_path = lock_dir / f"{key_prefix}_{idx}.lock"
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        return fd
+                    except OSError as e:
+                        os.close(fd)
+                        if e.errno not in (errno.EACCES, errno.EAGAIN):
+                            raise
+
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise WallTimeout("Exceeded max_wall_s while waiting for concurrency slot")
+                else:
+                    rem = None
+
+                backoff = min(0.150, 0.050 * (1.2 ** min(retries, 6)) + random.uniform(0.0, 0.030))
+                retries += 1
+                cond.wait(timeout=min(backoff, rem) if rem is not None else backoff)
+        finally:
+            try:
+                waiters.remove(ticket)
+            except ValueError:
+                pass
+            cond.notify_all()
+
+
+def _release_permit(key_prefix: str, fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    cond, _ = _get_concurrency_queue(key_prefix)
+    with cond:
+        cond.notify_all()
 
 
 def _resolve_timeout(pcfg: dict[str, Any], defaults: dict[str, Any]) -> int:
@@ -718,6 +831,7 @@ class LLMClient:
                 if pname not in merged_providers:
                     raise ConfigError(f"Unknown provider {pname!r} in {role_name}.{sname}")
                 _validate_params(raw_slot.get("params"), f"{role_name}.{sname}")
+                _validate_max_concurrency(raw_slot.get("max_concurrency"), f"{role_name}.{sname}")
 
                 handle = SlotHandle(role=role_name, name=sname, tier=tier, model=model, provider=pname)
                 role_entries.append((handle, dict(raw_slot)))
@@ -739,6 +853,7 @@ class LLMClient:
                 raise ConfigError(f"Unsupported auth_mode {auth_mode!r} for provider {pname!r}")
             _validate_headers(pcfg.get("headers"), f"providers.{pname}")
             _resolve_timeout(pcfg, defaults)
+            _validate_max_concurrency(pcfg.get("max_concurrency"), f"providers.{pname}")
             snames = pcfg.get("secret_names")
             if not isinstance(snames, list) or not snames or not all(isinstance(x, str) and x for x in snames):
                 raise ConfigError(f"Provider {pname!r} requires non-empty secret_names list")
@@ -810,46 +925,105 @@ class LLMClient:
                 raise CapHit(f"call_cap={self.call_cap} reached")
             if is_paid and self.max_paid_calls is not None and self.paid_calls >= self.max_paid_calls:
                 raise CapHit(f"max_paid_calls={self.max_paid_calls} reached")
-            self.calls += 1
-            if is_paid:
-                self.paid_calls += 1
-            start_key_index = self._rr_cursors.get(handle.provider, 0)
-            self._rr_cursors[handle.provider] = start_key_index + 1
 
-        self.emit(
-            "call_start",
-            role=handle.role,
-            slot=handle.name,
-            provider=handle.provider,
-            model=handle.model,
-            tier=handle.tier,
-        )
+        slot_limit = _validate_max_concurrency(slot_cfg.get("max_concurrency"), f"{handle.role}.{handle.name}")
+        prov_limit = _validate_max_concurrency(pcfg.get("max_concurrency"), f"providers.{handle.provider}")
+        slot_key: str | None = None
+        prov_key: str | None = None
+        slot_fd: int | None = None
+        prov_fd: int | None = None
+
+        if slot_limit is not None or prov_limit is not None:
+            resolved_secrets = load_secrets(pcfg["secret_names"], path=self.secrets_path)
+            base_url = str(pcfg["base_url"])
+            t_wait_start = time.monotonic()
+            deadline = self._deadline()
+            try:
+                if slot_limit is not None:
+                    slot_key = _concurrency_key_prefix(base_url, resolved_secrets, handle.model)
+                    slot_fd = _acquire_permit(slot_key, slot_limit, deadline)
+                if prov_limit is not None:
+                    prov_key = _concurrency_key_prefix(base_url, resolved_secrets)
+                    prov_fd = _acquire_permit(prov_key, prov_limit, deadline)
+            except Exception:
+                if prov_fd is not None and prov_key is not None:
+                    _release_permit(prov_key, prov_fd)
+                if slot_fd is not None and slot_key is not None:
+                    _release_permit(slot_key, slot_fd)
+                raise
+            waited_s = time.monotonic() - t_wait_start
+            if waited_s > 0.1:
+                self.emit("slot_wait", role=handle.role, slot=handle.name, waited_s=round(waited_s, 3))
+
         try:
-            res = call(
-                prompt,
-                model=handle.model,
-                provider_cfg=pcfg,
-                system=system,
-                messages=messages,
-                params=merged_params,
-                timeout_s=timeout_s,
-                secrets_path=self.secrets_path,
-                slot_name=handle.name,
-                provider_name=handle.provider,
-                tier=handle.tier,
+            with self._lock:
+                self.check_wall()
+                if self.call_cap is not None and self.calls >= self.call_cap:
+                    raise CapHit(f"call_cap={self.call_cap} reached")
+                if is_paid and self.max_paid_calls is not None and self.paid_calls >= self.max_paid_calls:
+                    raise CapHit(f"max_paid_calls={self.max_paid_calls} reached")
+                self.calls += 1
+                if is_paid:
+                    self.paid_calls += 1
+                start_key_index = self._rr_cursors.get(handle.provider, 0)
+                self._rr_cursors[handle.provider] = start_key_index + 1
+
+            self.emit(
+                "call_start",
                 role=handle.role,
-                start_key_index=start_key_index,
-                deadline=self._deadline(),
+                slot=handle.name,
+                provider=handle.provider,
+                model=handle.model,
+                tier=handle.tier,
             )
-            tok = int((res.usage or {}).get("total_tokens") or 0)
-            if tok:
-                with self._lock:
-                    self.tokens += tok
-            self.emit("call_end", role=handle.role, slot=handle.name, ok=True, tokens=tok)
-            return res
-        except Exception as e:
-            self.emit("call_end", role=handle.role, slot=handle.name, ok=False, error=scrub(str(e)))
-            raise
+            t_call_start = time.monotonic()
+            try:
+                res = call(
+                    prompt,
+                    model=handle.model,
+                    provider_cfg=pcfg,
+                    system=system,
+                    messages=messages,
+                    params=merged_params,
+                    timeout_s=timeout_s,
+                    secrets_path=self.secrets_path,
+                    slot_name=handle.name,
+                    provider_name=handle.provider,
+                    tier=handle.tier,
+                    role=handle.role,
+                    start_key_index=start_key_index,
+                    deadline=self._deadline(),
+                )
+                tok = int((res.usage or {}).get("total_tokens") or 0)
+                if tok:
+                    with self._lock:
+                        self.tokens += tok
+                self.emit(
+                    "call_end",
+                    role=handle.role,
+                    slot=handle.name,
+                    tier=handle.tier,
+                    ok=True,
+                    tokens=tok,
+                    latency_s=round(res.latency_s, 3),
+                )
+                return res
+            except Exception as e:
+                self.emit(
+                    "call_end",
+                    role=handle.role,
+                    slot=handle.name,
+                    tier=handle.tier,
+                    ok=False,
+                    latency_s=round(time.monotonic() - t_call_start, 3),
+                    error=scrub(str(e)),
+                )
+                raise
+        finally:
+            if prov_fd is not None and prov_key is not None:
+                _release_permit(prov_key, prov_fd)
+            if slot_fd is not None and slot_key is not None:
+                _release_permit(slot_key, slot_fd)
 
     def invoke_result(
         self,

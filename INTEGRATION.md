@@ -1,9 +1,9 @@
-# LLM_Client (`v1.2.2`) — Agent Integration Spec
+# LLM_Client (`v1.3.0`) — Agent Integration Spec
 
 > Machine-oriented contract for coding agents integrating `llm_client.py` into downstream Python projects. Human guide: `README.md`.
 
 ## 1. Core Invariants
-- **Module**: `llm_client.py` (`__version__ == "1.2.2"`), pure Python stdlib (`dataclasses`, `http.client`, `json`, `os`, `pathlib`, `re`, `socket`, `threading`, `time`, `typing`, `urllib.*`).
+- **Module**: `llm_client.py` (`__version__ == "1.3.0"`), pure Python stdlib (`collections`, `dataclasses`, `errno`, `fcntl`, `hashlib`, `http.client`, `itertools`, `json`, `os`, `pathlib`, `random`, `re`, `socket`, `tempfile`, `threading`, `time`, `typing`, `urllib.*`).
 - **Zero hardcoding**: No built-in models, URLs, vendors, gateway names, or default config paths. Callers own their project `config/*.json`.
 - **v1.2 Non-Goals**: No streaming (`stream`/SSE). No `surrogate` auth (`bearer` only). No tool calling (`tools`/`tool_choice` in `defaults.params`, `slot.params`, or runtime `params` raises `ConfigError` at init or `ValueError` at call time).
 
@@ -27,12 +27,14 @@
   - `headers`: optional plaintext `dict[str, str]` (non-empty keys/values validated at init/call; placed above `Content-Type` and below `Authorization: Bearer ...`, never overrides `Authorization`).
   - `timeout_s`: optional `int` strictly in `[1, 180]` (non-int/`bool`/out-of-range raises `ConfigError`; no silent clamp). Fallback chain: `provider.timeout_s` -> `defaults.call_timeout_s` -> `$LLM_CALL_TIMEOUT_S` -> `$NEX_CALL_TIMEOUT_S` -> `90`.
   - `retry_on_transient`: optional `bool` (default `True`). Set `False` for gateways that already retry internally.
+  - `max_concurrency`: optional positive `int` (`>= 1`, non-`bool`). Limits concurrent in-flight requests across threads (FIFO) and processes (`fcntl.flock` under `$LLM_LOCK_DIR`, default `tempfile.gettempdir()/llm_client_locks`), keyed by SHA-256 of `base_url` + sorted resolved secrets.
 - **`roles.<role>`**: Non-empty `list` of slot dicts tried in array order:
   - `model`: required non-empty `str`.
   - `provider`: required `str` present in merged `providers`.
   - `tier`: required `"free"` | `"paid"`.
   - `name`: optional unique `str` within role (defaults to `f"slot_{idx}"`).
   - `params`: optional `dict` (merged as `defaults.params` < `slot.params` < runtime `params`; `None` values omitted from request body).
+  - `max_concurrency`: optional positive `int` (`>= 1`, non-`bool`). Acquired before provider `max_concurrency` and released in reverse order; waiting shares `wall_deadline` (`WallTimeout` never triggers `slot_fallback`) and emits `slot_wait` when `waited_s > 0.1`. `call_end` includes `latency_s` and `tier`.
 
 ## 4. Secrets Resolution (`load_secrets`)
 ```python

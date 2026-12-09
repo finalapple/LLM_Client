@@ -1,4 +1,4 @@
-"""Standalone, zero-dependency, thread-safe LLM calling & failover engine (v1.2)."""
+"""Standalone, zero-dependency, thread-safe LLM calling & failover engine (v1.3)."""
 from __future__ import annotations
 
 import collections

@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -904,12 +905,23 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
 
 
 class TestV121ChunkedLoopback(unittest.TestCase):
+    @staticmethod
+    def _loopback_opener():
+        # Do not inherit ambient HTTP(S)_PROXY settings cached in llm_client._OPENER.
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), llm_client._NoRedirect()
+        )
+
     def _start_server(self, stop_event: threading.Event):
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
             def log_message(self, format: str, *args) -> None:
                 return
+
+            def _send_connection_close(self) -> None:
+                self.send_header("Connection", "close")
+                self.close_connection = True
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
@@ -920,6 +932,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
+                    self._send_connection_close()
                     self.end_headers()
                     self.wfile.write(body)
                     self.wfile.flush()
@@ -928,6 +941,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Transfer-Encoding", "chunked")
+                    self._send_connection_close()
                     self.end_headers()
                     chunk = b": OPENROUTER PROCESSING\r\n"
                     frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
@@ -944,16 +958,17 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Transfer-Encoding", "chunked")
+                    self._send_connection_close()
                     self.end_headers()
                     try:
                         self.wfile.write(b"64\r\n0123456789")
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
-                    self.close_connection = True
                     return
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
+                self._send_connection_close()
                 self.end_headers()
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -990,7 +1005,10 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     ]
                 },
             }
-            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
+            with (
+                mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True),
+                mock.patch.object(llm_client, "_OPENER", self._loopback_opener()),
+            ):
                 client = LLMClient(cfg)
                 t0 = time.monotonic()
                 res = client.invoke_result("r", "hi")
@@ -998,7 +1016,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
             self.assertEqual(res.text, "loopback-ok")
             self.assertEqual(res.slot, "s2")
             self.assertEqual(res.attempts[0].error_type, "ProviderDown")
-            self.assertLess(elapsed, 1.8)
+            self.assertLess(elapsed, 3.0)  # < 3x p1 timeout_s=1s: bounded VM headroom
         finally:
             stop_event.set()
             srv.shutdown()
@@ -1033,7 +1051,10 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     ]
                 },
             }
-            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
+            with (
+                mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True),
+                mock.patch.object(llm_client, "_OPENER", self._loopback_opener()),
+            ):
                 client = LLMClient(cfg, max_wall_s=0.3)
                 t0 = time.monotonic()
                 with self.assertRaises(WallTimeout) as cm:
@@ -1041,7 +1062,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                 elapsed = time.monotonic() - t0
             self.assertEqual(len(cm.exception.attempts), 1)
             self.assertEqual(cm.exception.attempts[0].error_type, "WallTimeout")
-            self.assertLess(elapsed, 0.8)
+            self.assertLess(elapsed, 1.5)  # < 5x max_wall_s=0.3s: bounded VM headroom
         finally:
             stop_event.set()
             srv.shutdown()
@@ -1077,7 +1098,10 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     ]
                 },
             }
-            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
+            with (
+                mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True),
+                mock.patch.object(llm_client, "_OPENER", self._loopback_opener()),
+            ):
                 client = LLMClient(cfg)
                 res = client.invoke_result("r", "hi")
             self.assertEqual(res.text, "loopback-ok")

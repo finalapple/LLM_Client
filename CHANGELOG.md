@@ -2,6 +2,18 @@
 
 All notable changes to `LLM_Client` are documented in this file.
 
+## [1.3.0] - 2026-12-09
+
+### Added
+- **Slot & provider `max_concurrency` control**: Optional positive integer (`>= 1`, non-`bool`) on `providers.<name>` and `roles.<role>[i]` (`ConfigError` on invalid values). Enforces in-process FIFO queueing (`threading.Condition` + `collections.deque`) and cross-process `fcntl.flock` lock pools under `$LLM_LOCK_DIR` (default `tempfile.gettempdir()/llm_client_locks`, `0o700`) keyed by truncated SHA-256 of resolved secrets (`p_`/`s_` prefix), with `50ms + 0~30ms` jittered backoff (capped at `150ms`).
+- **Budget & deadline safety**: Concurrency waits share `wall_deadline` (`WallTimeout` never triggers `slot_fallback`), and `calls`/`paid_calls` are incremented only after acquiring permits.
+- **Observability**: Emits `slot_wait(role, slot, waited_s)` when `waited_s > 0.1`, and includes `latency_s` and `tier` on `call_end` events.
+
+### Changed
+- **Version**: Bumped `__version__` to `"1.3.0"` (`schema_version` remains `1`, zero breaking API/schema changes).
+
+---
+
 ## [1.2.2] - 2026-12-09
 
 ### Fixed

@@ -1,4 +1,4 @@
-# LLM_Client (`v1.2.2`) — Human Guide
+# LLM_Client (`v1.3.0`) — Human Guide
 
 > **面向人类开发者的接入与使用指南**；如果你是 AI Agent，请直接阅读高密度英文契约文档 [INTEGRATION.md](INTEGRATION.md)。
 

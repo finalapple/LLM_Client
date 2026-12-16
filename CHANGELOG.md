@@ -2,6 +2,27 @@
 
 All notable changes to `LLM_Client` are documented in this file.
 
+## [2.0.0] - 2026-12-16
+
+### Breaking Changes
+- **Removed `max_concurrency` & `fcntl.flock` concurrency control**: Deleted `max_concurrency` config keys on `providers` and `roles.<role>[i]`, cross-process `fcntl.flock` lock files, in-process FIFO queues, and the `slot_wait` event. Downstream callers requiring concurrency limits should wrap `invoke*` externally.
+- **Removed `LLMClient(..., providers=..., roles=...)` constructor overrides**: Use a temp config file or `os.environ` for ephemeral overrides.
+- **Removed `NEX_*` & `~/.config/alice/secrets.md` implicit fallback**: Deleted `NEX_SECRETS_FILE`, `NEX_CALL_TIMEOUT_S`, and implicit `~/.config/alice/secrets.md` lookup. `_resolve_secrets_path()` returns `Path | None` (`secrets_path` > `$LLM_SECRETS_FILE` > `None` env-only).
+- **Removed `retry_on_transient`**: Replaced by `max_retries` (default `1`; set `0` to disable), `retry_backoff_s` (default `2.0`), and `max_retry_wait_s` (default `30.0`) on `defaults` and `providers.<name>`.
+- **Removed hardcoded `90s` timeout fallback & `180s` ceiling**: Timeout is now required business policy (`provider.timeout_s` > `defaults.call_timeout_s` > `$LLM_CALL_TIMEOUT_S` parsed as `float`), accepting any finite `float > 0` (`ConfigError` if unset). `call(..., timeout_s: float)` now requires `timeout_s` with no default.
+- **Strict config schema (`ConfigError` on unknown keys)**: Unknown keys on top-level `config`, `providers_file`, `defaults`, `providers.<name>` (including `call(provider_cfg=...)`), and `roles.<role>[i]` (including legacy `max_concurrency` and `retry_on_transient`) raise `ConfigError`. `params` and `headers` remain passthrough-exempt.
+- **Lazy `LLMClient.__init__` + explicit `preflight(roles=None)`**: `__init__` performs pure static schema validation only (never loads secrets or fails on unused roles in shared configs). Call `client.preflight(roles=...)` for fail-fast validation of timeout, secrets, and `max_paid_calls` on target roles only.
+
+### Added
+- **Unified RFC 9110 `Retry-After` retry & key-rotation engine (`_execute_slot_http`)**: Shared by `invoke_slot()` and stateless `call()`. In multi-key pools, `429` rotates non-last keys at `0s` wait without consuming `max_retries`; on the last/single key, `429` honors `Retry-After` (integer seconds or HTTP-date, fallback `retry_backoff_s`) capped by `max_retry_wait_s` and `max_wall_s`. `408`/`5xx`/`OSError`/`http.client.HTTPException` retry up to `max_retries` with `min(retry_backoff_s, max_retry_wait_s)`.
+- **Dual fail-closed `max_paid_calls` guard**: Enforced in both `preflight()` (target roles) and `invoke_slot()`.
+- **4 Consumer-Profile contract tests** in `tests/test_llm_client.py` (`TestV20UniversalCore`).
+
+### Changed
+- **Version**: Bumped `__version__` to `"2.0.0"` (`schema_version` remains `1`; `llm_client.py` slimmed to 840 LOC across 3 orthogonal sections: Protocol Transport, Policy Router, Config & Secret Adapter).
+
+---
+
 ## [1.3.0] - 2026-12-09
 
 ### Added

@@ -6,7 +6,7 @@
       "auth_mode": "bearer",
       "secret_names": ["GATEWAY_API_KEY"],
       "timeout_s": 35,
-      "retry_on_transient": false
+      "max_retries": 0
     },
     "direct-provider-a": {
       "base_url": "https://example.invalid/v1/chat/completions",
@@ -16,7 +16,7 @@
         "X-Title": "your-app-name"
       },
       "timeout_s": 90,
-      "retry_on_transient": true
+      "max_retries": 1
     }
   }
 }

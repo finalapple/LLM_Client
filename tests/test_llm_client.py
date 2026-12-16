@@ -95,14 +95,14 @@ def _base_cfg() -> dict:
                 "auth_mode": "bearer",
                 "secret_names": ["GW_KEY"],
                 "timeout_s": 30,
-                "retry_on_transient": False,
+                "max_retries": 0,
             },
             "p-dir": {
                 "base_url": "https://example.invalid/dir",
                 "auth_mode": "bearer",
                 "secret_names": ["DIR_KEY_1", "DIR_KEY_2"],
                 "timeout_s": 60,
-                "retry_on_transient": True,
+                "max_retries": 1,
             },
         },
     }
@@ -134,17 +134,12 @@ class TestExplicitSecrets(unittest.TestCase):
     def test_file_fallback_priority(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             llm_f = Path(td) / "llm.md"
-            nex_f = Path(td) / "nex.md"
             llm_f.write_text("K1=from-llm\n", encoding="utf-8")
-            nex_f.write_text("K1=from-nex\n", encoding="utf-8")
-            with mock.patch.dict(
-                os.environ,
-                {"LLM_SECRETS_FILE": str(llm_f), "NEX_SECRETS_FILE": str(nex_f)},
-                clear=True,
-            ):
+            with mock.patch.dict(os.environ, {"LLM_SECRETS_FILE": str(llm_f)}, clear=True):
                 self.assertEqual(load_secrets(["K1"]), ["from-llm"])
-            with mock.patch.dict(os.environ, {"NEX_SECRETS_FILE": str(nex_f)}, clear=True):
-                self.assertEqual(load_secrets(["K1"]), ["from-nex"])
+            # Without secrets_path or LLM_SECRETS_FILE, no implicit disk path is read
+            with mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(load_secrets(["K1"]), [])
 
     def test_env_only_skips_disk_and_permission_error_handled(self) -> None:
         # When all secret_names are in os.environ, filesystem must not be touched
@@ -165,19 +160,20 @@ class TestExplicitSecrets(unittest.TestCase):
 
 class TestConfigValidationAndOverrides(unittest.TestCase):
     def test_version_and_no_legacy_symbols(self) -> None:
-        self.assertEqual(__version__, "1.3.0")
+        self.assertEqual(__version__, "2.0.0")
         self.assertFalse(hasattr(llm_client, "PoolStop"))
         self.assertFalse(hasattr(llm_client, "BudgetExhausted"))
         src = Path(llm_client.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("surrogate", src)
-        self.assertNotIn("dynamic_credentials", src)
+        for forbidden in ("surrogate", "dynamic_credentials", "NEX_SECRETS_FILE", "NEX_CALL_TIMEOUT_S", "fcntl", "slot_wait"):
+            self.assertNotIn(forbidden, src)
 
     def test_config_errors(self) -> None:
         env = {"GW_KEY": "g0", "DIR_KEY_1": "d1"}
         with mock.patch.dict(os.environ, env, clear=True):
-            # Missing max_paid_calls when paid slot enabled -> fail-closed ConfigError
+            # Missing max_paid_calls when paid slot enabled -> fail-closed ConfigError in preflight()
+            c_unbounded = LLMClient(_base_cfg())
             with self.assertRaises(ConfigError):
-                LLMClient(_base_cfg())
+                c_unbounded.preflight()
 
             # free_only=True skips paid-only provider key check
             cfg_paid_only_prov = _base_cfg()
@@ -188,6 +184,7 @@ class TestConfigValidationAndOverrides(unittest.TestCase):
                 "secret_names": ["MISSING_PAID_KEY"],
             }
             c = LLMClient(cfg_paid_only_prov, free_only=True)
+            c.preflight()
             self.assertEqual([s.name for s in c.iter_slots("translate")], ["gw-free", "dir-free"])
 
             # Bad schema_version
@@ -226,7 +223,7 @@ class TestConfigValidationAndOverrides(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 LLMClient(rel_dict, max_paid_calls=1)
 
-    def test_relative_providers_file_independent_of_cwd_and_in_memory_override(self) -> None:
+    def test_relative_providers_file_independent_of_cwd(self) -> None:
         example_cfg = Path(__file__).resolve().parents[1] / "config" / "models.example.json"
         orig_text = example_cfg.read_text(encoding="utf-8")
         env = {"GATEWAY_API_KEY": "gw", "DIRECT_A_KEY_1": "da1"}
@@ -235,17 +232,9 @@ class TestConfigValidationAndOverrides(unittest.TestCase):
             try:
                 os.chdir(other_cwd)
                 with mock.patch.dict(os.environ, env, clear=True):
-                    client = LLMClient(
-                        example_cfg,
-                        max_paid_calls=1,
-                        providers={"custom-p": {"base_url": "https://example.invalid/c", "secret_names": ["GW_KEY"]}},
-                        roles={
-                            "translate": [
-                                {"name": "tmp", "model": "tmp-m", "provider": "gateway-proxy", "tier": "free"}
-                            ]
-                        },
-                    )
-                    self.assertEqual([h.name for h in client.iter_slots("translate")], ["tmp"])
+                    client = LLMClient(example_cfg, max_paid_calls=1)
+                    client.preflight()
+                    self.assertTrue(len(client.iter_slots("translate")) >= 1)
             finally:
                 os.chdir(old_cwd)
         self.assertEqual(example_cfg.read_text(encoding="utf-8"), orig_text)
@@ -298,7 +287,9 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
             mock.patch.object(llm_client, "_OPENER", opener),
             mock.patch("llm_client.time.sleep") as sleep_mock,
         ):
-            client = LLMClient(_base_cfg(), max_paid_calls=2, on_event=lambda ev, **kw: events.append((ev, kw)))
+            cfg = _base_cfg()
+            cfg["providers"]["p-dir"]["max_retries"] = 0
+            client = LLMClient(cfg, max_paid_calls=2, on_event=lambda ev, **kw: events.append((ev, kw)))
             res = client.invoke_result("translate", "hi")
 
         sleep_mock.assert_not_called()
@@ -377,10 +368,10 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
             mock.patch.object(llm_client, "_OPENER", opener2),
         ):
             with self.assertRaises(ContentFilteredError):
-                call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-gw"])
+                call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-gw"], timeout_s=30)
 
-    def test_retry_on_transient_and_wall_clock_cascade(self) -> None:
-        # retry_on_transient=False -> no retry on 502
+    def test_max_retries_and_wall_clock_cascade(self) -> None:
+        # max_retries=0 -> no retry on 502
         opener = mock.MagicMock()
         opener.open.side_effect = [_make_http_error(502, "bad gw"), _fake_http_response({"choices": [{"message": {"content": "ok"}}]})]
         with (
@@ -393,7 +384,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         self.assertEqual(res.slot, "dir-free")
         sleep_mock.assert_not_called()
 
-        # retry_on_transient=True with max_wall_s <= 2.0 -> WallTimeout before sleep(2)
+        # max_retries=1 with max_wall_s <= 2.0 -> WallTimeout before sleep(2)
         opener_to = mock.MagicMock()
         opener_to.open.side_effect = _make_http_error(503, "busy")
         with (
@@ -402,7 +393,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
             mock.patch("llm_client.time.sleep") as sleep_mock2,
         ):
             cfg = _base_cfg()
-            cfg["roles"]["translate"] = [cfg["roles"]["translate"][1]]  # p-dir with retry_on_transient=True
+            cfg["roles"]["translate"] = [cfg["roles"]["translate"][1]]  # p-dir with max_retries=1
             client_w = LLMClient(cfg, max_wall_s=1.5)
             with self.assertRaises(WallTimeout):
                 client_w.invoke_result("translate", "hi")
@@ -487,6 +478,7 @@ class TestV11FreezeContracts(unittest.TestCase):
                 "p-rr": {
                     "base_url": "https://example.invalid/v1/chat/completions",
                     "secret_names": ["K0", "K1", "K2"],
+                    "timeout_s": 30,
                 }
             },
             "roles": {"r": [{"name": "s0", "model": "m", "provider": "p-rr", "tier": "free"}]},
@@ -531,7 +523,7 @@ class TestV11FreezeContracts(unittest.TestCase):
                 mock.patch.object(llm_client, "_OPENER", opener),
                 mock.patch("llm_client.time.sleep") as sleep_mock,
             ):
-                res = call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-dir"])
+                res = call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-dir"], timeout_s=30)
             self.assertEqual(res.text, "recovered")
             sleep_mock.assert_called_once_with(2)
 
@@ -583,6 +575,7 @@ class TestV11FreezeContracts(unittest.TestCase):
                 "p": {
                     "base_url": "  https://example.invalid/custom/endpoint  ",
                     "secret_names": ["K1"],
+                    "timeout_s": 30,
                 }
             },
             "roles": {"summarize": [{"name": "s0", "model": "m", "provider": "p", "tier": "free"}]},
@@ -593,7 +586,7 @@ class TestV11FreezeContracts(unittest.TestCase):
         ):
             client = LLMClient(cfg)
             res = client.invoke_result("summarize", "hi")
-            direct = call("hi", model="m", provider_cfg=cfg["providers"]["p"])
+            direct = call("hi", model="m", provider_cfg=cfg["providers"]["p"], timeout_s=30)
         self.assertEqual(res.role, "summarize")
         self.assertEqual(res.attempts[0].role, "summarize")
         self.assertEqual(direct.role, "direct")
@@ -611,7 +604,7 @@ class TestV11FreezeContracts(unittest.TestCase):
             with self.assertRaises(ConfigError):
                 LLMClient(cfg)
             with self.assertRaises(ConfigError):
-                call("hi", model="m", provider_cfg=cfg["providers"]["p"])
+                call("hi", model="m", provider_cfg=cfg["providers"]["p"], timeout_s=30)
 
     def test_custom_headers_and_validation(self) -> None:
         seen_headers: list[dict[str, str]] = []
@@ -628,6 +621,7 @@ class TestV11FreezeContracts(unittest.TestCase):
                 "p": {
                     "base_url": "https://example.invalid/v1/chat/completions",
                     "secret_names": ["K1"],
+                    "timeout_s": 30,
                     "headers": {"X-Title": "my-app", "authorization": "Bearer evil"},
                 }
             },
@@ -688,18 +682,18 @@ class TestV11FreezeContracts(unittest.TestCase):
             res = client.invoke_result("translate", "hi")
         self.assertEqual(res.text, "ok")
 
-        for bad_to in (300, 0, True):
+        for bad_to in (0, -1.5, True, float("nan"), float("inf")):
             cfg = _base_cfg()
             cfg["providers"]["p-gw"]["timeout_s"] = bad_to
             with mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True):
                 with self.assertRaises(ConfigError):
                     LLMClient(cfg, max_paid_calls=1)
 
-        cfg_def = _base_cfg()
-        cfg_def["defaults"]["call_timeout_s"] = 181
+        cfg_long = _base_cfg()
+        cfg_long["defaults"]["call_timeout_s"] = 300.5
         with mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True):
-            with self.assertRaises(ConfigError):
-                LLMClient(cfg_def, max_paid_calls=1)
+            c_long = LLMClient(cfg_long, max_paid_calls=1)
+            c_long.preflight()
 
 
 class TestV12DeadlineAndAtomic(unittest.TestCase):
@@ -784,7 +778,7 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
 
         cfg = _base_cfg()
         cfg["providers"]["p-gw"]["timeout_s"] = 10
-        cfg["providers"]["p-gw"]["retry_on_transient"] = False
+        cfg["providers"]["p-gw"]["max_retries"] = 0
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
             mock.patch.object(llm_client, "_OPENER", opener),
@@ -984,13 +978,13 @@ class TestV121ChunkedLoopback(unittest.TestCase):
             port = srv.server_address[1]
             cfg = {
                 "schema_version": 1,
-                "defaults": {"call_timeout_s": 5, "retry_on_transient": False},
+                "defaults": {"call_timeout_s": 5, "max_retries": 0},
                 "providers": {
                     "p1": {
                         "base_url": f"http://127.0.0.1:{port}/slow",
                         "secret_names": ["K1"],
                         "timeout_s": 1,
-                        "retry_on_transient": False,
+                        "max_retries": 0,
                     },
                     "p2": {
                         "base_url": f"http://127.0.0.1:{port}/ok",
@@ -1031,7 +1025,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
             port = srv.server_address[1]
             cfg = {
                 "schema_version": 1,
-                "defaults": {"call_timeout_s": 10, "retry_on_transient": True},
+                "defaults": {"call_timeout_s": 10, "max_retries": 1},
                 "providers": {
                     "p1": {
                         "base_url": f"http://127.0.0.1:{port}/slow",
@@ -1077,13 +1071,13 @@ class TestV121ChunkedLoopback(unittest.TestCase):
             port = srv.server_address[1]
             cfg = {
                 "schema_version": 1,
-                "defaults": {"call_timeout_s": 5, "retry_on_transient": False},
+                "defaults": {"call_timeout_s": 5, "max_retries": 0},
                 "providers": {
                     "p1": {
                         "base_url": f"http://127.0.0.1:{port}/drop",
                         "secret_names": ["K1"],
                         "timeout_s": 5,
-                        "retry_on_transient": False,
+                        "max_retries": 0,
                     },
                     "p2": {
                         "base_url": f"http://127.0.0.1:{port}/ok",
@@ -1136,7 +1130,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                 self.closed = True
 
         cfg = _base_cfg()
-        cfg["providers"]["p-gw"]["retry_on_transient"] = True
+        cfg["providers"]["p-gw"]["max_retries"] = 1
         env = {"GW_KEY": "k1", "DIR_KEY_1": "k2", "DIR_KEY_2": "k3"}
         with mock.patch.dict(os.environ, env, clear=True):
             client = LLMClient(cfg, max_paid_calls=5)
@@ -1176,206 +1170,200 @@ class TestV121ChunkedLoopback(unittest.TestCase):
         self.assertEqual(ctx.exception.attempts[0].error_type, "WallTimeout")
 
 
-class TestV13ConcurrencyControl(unittest.TestCase):
-    def test_max_concurrency_config_validation(self) -> None:
-        base_cfg = {
+class TestV20UniversalCore(unittest.TestCase):
+    def test_strict_unknown_keys_and_no_legacy_overrides(self) -> None:
+        cfg = _base_cfg()
+        with self.assertRaises(TypeError):
+            LLMClient(cfg, providers={})  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            LLMClient(cfg, roles={})  # type: ignore[call-arg]
+
+        bad_cases = [
+            ("top", {**cfg, "extra_top": 1}),
+            ("defaults", {**cfg, "defaults": {**cfg["defaults"], "unknown_def": 1}}),
+            ("provider_mc", {**cfg, "providers": {**cfg["providers"], "p-gw": {**cfg["providers"]["p-gw"], "max_concurrency": 2}}}),
+            ("provider_rot", {**cfg, "providers": {**cfg["providers"], "p-gw": {**cfg["providers"]["p-gw"], "retry_on_transient": True}}}),
+            ("slot_mc", {**cfg, "roles": {"translate": [{**cfg["roles"]["translate"][0], "max_concurrency": 1}]}}),
+        ]
+        for label, bad_cfg in bad_cases:
+            with self.subTest(label=label), self.assertRaises(ConfigError):
+                LLMClient(bad_cfg, max_paid_calls=1)
+
+        with tempfile.TemporaryDirectory() as td:
+            pf = Path(td) / "providers.json"
+            pf.write_text(json.dumps({"schema_version": 1, "providers": cfg["providers"], "bogus": True}), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                LLMClient({**cfg, "providers_file": str(pf)}, max_paid_calls=1)
+
+    def test_parse_retry_after_rfc9110(self) -> None:
+        self.assertEqual(llm_client._parse_retry_after("7"), 7.0)
+        self.assertEqual(llm_client._parse_retry_after(" 0 "), 0.0)
+        self.assertIsNone(llm_client._parse_retry_after("-5"))
+        self.assertIsNone(llm_client._parse_retry_after("not-a-date"))
+        self.assertIsNone(llm_client._parse_retry_after(None))
+        # Past HTTP-date -> clamped to 0.0
+        self.assertEqual(llm_client._parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), 0.0)
+        # Future HTTP-date (both GMT and timezone-naive)
+        import datetime
+        from email.utils import format_datetime
+        fut = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=5)
+        parsed = llm_client._parse_retry_after(format_datetime(fut, usegmt=True))
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertGreater(parsed, 1.0)
+        self.assertLessEqual(parsed, 6.0)
+        naive_str = fut.strftime("%a, %d %b %Y %H:%M:%S")
+        parsed_naive = llm_client._parse_retry_after(naive_str)
+        self.assertIsNotNone(parsed_naive)
+        assert parsed_naive is not None
+        self.assertGreater(parsed_naive, 1.0)
+
+    def test_call_requires_timeout_s_and_no_default_90(self) -> None:
+        with self.assertRaises(TypeError):
+            call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-gw"])  # type: ignore[call-arg]
+        cfg_no_to = {
             "schema_version": 1,
-            "providers": {
-                "p1": {
-                    "base_url": "https://p1.example/v1/chat/completions",
-                    "secret_names": ["K1"],
-                }
-            },
-            "roles": {
-                "r": [{"name": "s1", "model": "m1", "provider": "p1", "tier": "free"}]
-            },
+            "providers": {"p": {"base_url": "https://example.invalid/v1", "secret_names": ["K1"]}},
+            "roles": {"r": [{"name": "s", "model": "m", "provider": "p", "tier": "free"}]},
         }
         with mock.patch.dict(os.environ, {"K1": "secret-1"}, clear=True):
-            for bad in (0, -1, True, "2"):
-                cfg_slot = json.loads(json.dumps(base_cfg))
-                cfg_slot["roles"]["r"][0]["max_concurrency"] = bad
-                with self.assertRaises(ConfigError):
-                    LLMClient(cfg_slot)
+            c = LLMClient(cfg_no_to)
+            with self.assertRaises(ConfigError):
+                c.preflight()
+            with self.assertRaises(ConfigError):
+                c.invoke("r", "hi")
 
-                cfg_prov = json.loads(json.dumps(base_cfg))
-                cfg_prov["providers"]["p1"]["max_concurrency"] = bad
-                with self.assertRaises(ConfigError):
-                    LLMClient(cfg_prov)
+    def test_profile_1_multi_key_free_pool_zero_wait_rotation(self) -> None:
+        cfg = {
+            "schema_version": 1,
+            "defaults": {"call_timeout_s": 30, "max_retries": 0},
+            "providers": {
+                "p-free": {"base_url": "https://example.invalid/free", "secret_names": ["FK1", "FK2"]},
+                "p-bak": {"base_url": "https://example.invalid/bak", "secret_names": ["BK1"]},
+            },
+            "roles": {
+                "batch": [
+                    {"name": "free-pool", "model": "m1", "provider": "p-free", "tier": "free"},
+                    {"name": "free-bak", "model": "m2", "provider": "p-bak", "tier": "free"},
+                ]
+            },
+        }
+        opener = mock.MagicMock()
+        opener.open.side_effect = [
+            _make_http_error(401, "bad key"),
+            _make_http_error(429, "rate limit"),
+            _fake_http_response({"choices": [{"message": {"content": "from-bak"}}]}),
+        ]
+        with (
+            mock.patch.dict(os.environ, {"FK1": "s1", "FK2": "s2", "BK1": "b1"}, clear=True),
+            mock.patch.object(llm_client, "_OPENER", opener),
+            mock.patch("llm_client.time.sleep") as sleep_mock,
+        ):
+            client = LLMClient(cfg)
+            client.preflight(["batch"])
+            res = client.invoke_result("batch", "hi")
+        self.assertEqual(res.slot, "free-bak")
+        self.assertEqual(res.text, "from-bak")
+        self.assertEqual([a.status_code for a in res.attempts], [401, 429, 200])
+        sleep_mock.assert_not_called()
 
-    def test_slot_concurrency_fifo_events_and_no_fallback_on_wall_timeout(self) -> None:
-        with tempfile.TemporaryDirectory() as lock_dir:
-            cfg = {
-                "schema_version": 1,
-                "providers": {
-                    "p1": {
-                        "base_url": "https://p1.example/v1/chat/completions",
-                        "secret_names": ["K1"],
-                        "max_concurrency": 2,
+    def test_profile_2_single_key_paid_429_retry_after_and_accounting(self) -> None:
+        cfg = {
+            "schema_version": 1,
+            "defaults": {"call_timeout_s": 30, "max_retries": 1, "retry_backoff_s": 2.0, "max_retry_wait_s": 5.0},
+            "providers": {
+                "p-paid": {"base_url": "https://example.invalid/paid", "secret_names": ["PK1"]},
+            },
+            "roles": {
+                "news_leg": [{"name": "paid-slot", "model": "gpt-paid", "provider": "p-paid", "tier": "paid"}]
+            },
+        }
+        err_429 = urllib.error.HTTPError(
+            "https://example.invalid/paid", 429, "Too Many",
+            hdrs={"Retry-After": "12"},  # type: ignore[arg-type]
+            fp=io.BytesIO(b"slow down"),
+        )
+        opener = mock.MagicMock()
+        opener.open.side_effect = [err_429, _fake_http_response({"choices": [{"message": {"content": "paid-ok"}}]})]
+        with (
+            mock.patch.dict(os.environ, {"PK1": "pk-secret"}, clear=True),
+            mock.patch.object(llm_client, "_OPENER", opener),
+            mock.patch("llm_client.time.sleep") as sleep_mock,
+        ):
+            client = LLMClient(cfg, max_paid_calls=2)
+            client.preflight(["news_leg"])
+            res = client.invoke_result("news_leg", "analyze")
+        self.assertEqual(res.text, "paid-ok")
+        self.assertEqual(client.paid_calls, 1)
+        self.assertEqual(len(res.attempts), 2)
+        self.assertEqual([a.status_code for a in res.attempts], [429, 200])
+        sleep_mock.assert_called_once_with(5.0)  # Retry-After=12 capped by max_retry_wait_s=5.0
+
+    def test_profile_3_mixed_shared_config_preflight_isolation_and_dual_paid_guard(self) -> None:
+        cfg = {
+            "schema_version": 1,
+            "providers": {
+                "p-free": {"base_url": "https://example.invalid/free", "secret_names": ["FK1"], "timeout_s": 15},
+                "p-unused": {"base_url": "https://example.invalid/unused", "secret_names": ["MISSING_UNUSED"]},
+                "p-paid": {"base_url": "https://example.invalid/paid", "secret_names": ["PK1"], "timeout_s": 20},
+            },
+            "roles": {
+                "free_role": [{"name": "f1", "model": "m-f", "provider": "p-free", "tier": "free"}],
+                "unused_role": [{"name": "u1", "model": "m-u", "provider": "p-unused", "tier": "paid"}],
+                "news_leg": [{"name": "p1", "model": "m-p", "provider": "p-paid", "tier": "paid"}],
+            },
+        }
+        with mock.patch.dict(os.environ, {"FK1": "fk-1", "PK1": "pk-1"}, clear=True):
+            # __init__ succeeds even though unused_role has missing secret, no timeout, and max_paid_calls=None
+            client = LLMClient(cfg, max_paid_calls=None)
+            client.preflight(["free_role"])  # Isolates to free_role only
+            with self.assertRaises(ConfigError):
+                client.preflight(["nonexistent_role"])
+            with self.assertRaises(ConfigError):
+                client.preflight(["news_leg"])  # Dual guard #1: preflight blocks uncapped paid
+            paid_handle = client.iter_slots("news_leg")[0]
+            with self.assertRaises(ConfigError):
+                client.invoke_slot(paid_handle, "hi")  # Dual guard #2: invoke_slot blocks uncapped paid
+
+    def test_profile_4_long_generation_float_timeout_and_params_passthrough(self) -> None:
+        cfg = {
+            "schema_version": 1,
+            "providers": {
+                "p-long": {"base_url": "https://example.invalid/long", "secret_names": ["LK1"], "timeout_s": 300.5},
+            },
+            "roles": {
+                "reasoning": [
+                    {
+                        "name": "r1",
+                        "model": "reasoner",
+                        "provider": "p-long",
+                        "tier": "free",
+                        "params": {"reasoning_effort": "high"},
                     }
-                },
-                "roles": {
-                    "r": [
-                        {
-                            "name": "s_free",
-                            "model": "m1",
-                            "provider": "p1",
-                            "tier": "free",
-                            "max_concurrency": 1,
-                        },
-                        {
-                            "name": "s_paid",
-                            "model": "m2",
-                            "provider": "p1",
-                            "tier": "paid",
-                        },
-                    ]
-                },
-            }
-            events: list[tuple[str, dict]] = []
-            in_flight = 0
-            peak_in_flight = 0
-            order: list[int] = []
-            guard = threading.Lock()
+                ]
+            },
+        }
+        seen_bodies: list[dict] = []
+        seen_timeouts: list[float] = []
 
-            def fake_open(req, timeout=None):
-                nonlocal in_flight, peak_in_flight
-                with guard:
-                    in_flight += 1
-                    peak_in_flight = max(peak_in_flight, in_flight)
-                    payload = json.loads(req.data.decode("utf-8"))
-                    order.append(int(payload["messages"][0]["content"]))
-                time.sleep(0.14)
-                with guard:
-                    in_flight -= 1
-                return _fake_http_response(
-                    {"choices": [{"message": {"content": "ok"}}], "usage": {"total_tokens": 5}}
-                )
+        def fake_open(req, timeout=None):
+            seen_bodies.append(json.loads(req.data.decode("utf-8")))
+            seen_timeouts.append(timeout)
+            return _fake_http_response({"choices": [{"message": {"content": "deep-answer"}}]})
 
-            with mock.patch.dict(os.environ, {"K1": "sec-fifo", "LLM_LOCK_DIR": lock_dir}, clear=True):
-                client = LLMClient(
-                    cfg,
-                    max_paid_calls=2,
-                    on_event=lambda ev, **kw: events.append((ev, kw)),
-                )
-                with mock.patch.object(llm_client._OPENER, "open", side_effect=fake_open):
-                    results: list[str] = []
-
-                    def worker(idx: int) -> None:
-                        results.append(client.invoke("r", str(idx)))
-
-                    threads = []
-                    for i in range(3):
-                        t = threading.Thread(target=worker, args=(i,))
-                        t.start()
-                        threads.append(t)
-                        time.sleep(0.02)
-                    for t in threads:
-                        t.join(timeout=5)
-
-            self.assertEqual(len(results), 3)
-            self.assertEqual(peak_in_flight, 1)
-            self.assertEqual(order, [0, 1, 2])
-            self.assertEqual(client.calls, 3)
-            self.assertEqual(client.paid_calls, 0)
-            wait_events = [kw for ev, kw in events if ev == "slot_wait"]
-            self.assertGreaterEqual(len(wait_events), 1)
-            self.assertTrue(all(kw["waited_s"] > 0.1 for kw in wait_events))
-            end_events = [kw for ev, kw in events if ev == "call_end"]
-            self.assertEqual(len(end_events), 3)
-            for kw in end_events:
-                self.assertIn("latency_s", kw)
-                self.assertEqual(kw["tier"], "free")
-
-            # WallTimeout while queued: must not fallback to paid slot or consume calls/paid_calls
-            with mock.patch.dict(os.environ, {"K1": "sec-timeout", "LLM_LOCK_DIR": lock_dir}, clear=True):
-                client_t = LLMClient(cfg, max_paid_calls=2, max_wall_s=0.12)
-                errs: list[Exception] = []
-
-                def slow_open(req, timeout=None):
-                    time.sleep(0.25)
-                    return _fake_http_response({"choices": [{"message": {"content": "ok"}}]})
-
-                with mock.patch.object(llm_client._OPENER, "open", side_effect=slow_open):
-                    def run_one() -> None:
-                        try:
-                            client_t.invoke_result("r", "hello")
-                        except Exception as e:
-                            errs.append(e)
-
-                    t1 = threading.Thread(target=run_one)
-                    t2 = threading.Thread(target=run_one)
-                    t1.start()
-                    time.sleep(0.02)
-                    t2.start()
-                    t1.join(timeout=5)
-                    t2.join(timeout=5)
-
-                self.assertEqual(client_t.paid_calls, 0)
-                self.assertEqual(client_t.calls, 1)
-                self.assertEqual(len(errs), 2)
-                self.assertTrue(all(isinstance(e, WallTimeout) for e in errs))
-
-    def test_cross_process_flock_and_secret_hash_isolation(self) -> None:
-        import subprocess
-        import sys
-
-        with tempfile.TemporaryDirectory() as lock_dir:
-            base_url = "https://p1.example/v1/chat/completions"
-            # Different resolved secrets must map to different lock prefixes
-            k_a = llm_client._concurrency_key_prefix(base_url, ["secret-A"], "m1")
-            k_b = llm_client._concurrency_key_prefix(base_url, ["secret-B"], "m1")
-            self.assertNotEqual(k_a, k_b)
-            self.assertTrue(k_a.startswith("s_"))
-
-            # Hold the cross-process lock in a child process for 0.25s
-            child_code = (
-                "import os, sys, time\n"
-                "sys.path.insert(0, sys.argv[1])\n"
-                "import llm_client\n"
-                "k = llm_client._concurrency_key_prefix(sys.argv[2], ['shared-sec'], 'm1')\n"
-                "fd = llm_client._acquire_permit(k, 1, None)\n"
-                "print('LOCKED', flush=True)\n"
-                "time.sleep(0.25)\n"
-                "llm_client._release_permit(k, fd)\n"
-            )
-            env = {"LLM_LOCK_DIR": lock_dir, "K1": "shared-sec"}
-            llm_dir = str(Path(llm_client.__file__).resolve().parent)
-            proc = subprocess.Popen(
-                [sys.executable, "-c", child_code, llm_dir, base_url],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env={**os.environ, **env},
-            )
-            try:
-                assert proc.stdout is not None
-                line = proc.stdout.readline().strip()
-                self.assertEqual(line, "LOCKED")
-                cfg = {
-                    "schema_version": 1,
-                    "providers": {"p1": {"base_url": base_url, "secret_names": ["K1"]}},
-                    "roles": {"r": [{"name": "s1", "model": "m1", "provider": "p1", "tier": "free", "max_concurrency": 1}]},
-                }
-                events: list[tuple[str, dict]] = []
-                with mock.patch.dict(os.environ, env, clear=True):
-                    client = LLMClient(cfg, on_event=lambda ev, **kw: events.append((ev, kw)))
-                    with mock.patch.object(
-                        llm_client._OPENER,
-                        "open",
-                        return_value=_fake_http_response({"choices": [{"message": {"content": "after-child"}}]}),
-                    ):
-                        t0 = time.monotonic()
-                        res = client.invoke("r", "hi")
-                        elapsed = time.monotonic() - t0
-                self.assertEqual(res, "after-child")
-                self.assertGreaterEqual(elapsed, 0.15)
-                self.assertTrue(any(ev == "slot_wait" for ev, _ in events))
-            finally:
-                proc.wait(timeout=5)
-                if proc.stdout:
-                    proc.stdout.close()
-                if proc.stderr:
-                    proc.stderr.close()
+        opener = mock.MagicMock()
+        opener.open.side_effect = fake_open
+        with (
+            mock.patch.dict(os.environ, {"LK1": "lk-1"}, clear=True),
+            mock.patch.object(llm_client, "_OPENER", opener),
+        ):
+            client = LLMClient(cfg)
+            client.preflight(["reasoning"])
+            res = client.invoke_result("reasoning", "think hard")
+        self.assertEqual(res.text, "deep-answer")
+        self.assertEqual(seen_timeouts, [300.5])
+        self.assertEqual(seen_bodies[0].get("reasoning_effort"), "high")
+        self.assertNotIn("max_tokens", seen_bodies[0])
 
 
 if __name__ == "__main__":

@@ -1,18 +1,59 @@
-# LLM_Client (`v1.3.0`) — Human Guide
+# LLM_Client (`v2.1.0`) — Human Guide
 
 > **面向人类开发者的接入与使用指南**；如果你是 AI Agent，请直接阅读高密度英文契约文档 [INTEGRATION.md](INTEGRATION.md)。
 
-独立、零依赖、线程安全的 Python 标准库 LLM 调用与容灾引擎（`llm_client.py`）。供各业务脚本（如 `nex-next`、翻译、总结、监控等）同进程 `import` 复用，统一处理多 Key 轮换、多槽位降级、安全预算帽与脱敏审计。
+独立、线程安全的 Python LLM 调用与容灾引擎（`llm_client.py`）。供各业务脚本（如 `nex-next`、QDII、翻译、总结等）同进程 `import` 复用，统一处理多 Key 轮换、多槽位降级、安全预算帽、脱敏审计、以及原生 `google_interactions` REST 协议适配。
+
+---
+
+## 0. v2.1.0 升级与下游适配指南
+
+1. **唯一第三方依赖与纯 stdlib 回滚锚点**：
+   - `v2.1.0` 将底层 HTTP 传输从 `urllib` 升级为 `requests`（`requirements.txt` 仅含 `requests>=2.32,<3`，零 `google-genai` SDK）。接入方需执行：
+     ```bash
+     pip install -r requirements.txt
+     ```
+     若运行环境未安装 `requests`，`client.preflight()` 会显式抛出 `ConfigError` 提示安装。
+   - 如需纯 Python 标准库零依赖版本，可随时回滚至 Git tag **`v2.0.0`**。
+2. **零代码修改兼容保证**：
+   - 所有 `v2.0.0` 公开接口（`LLMClient`、`invoke`、`invoke_result`、`invoke_slot`、`preflight`、`call`）及既有 `openai_chat` 配置**100% 向后兼容**；`AttemptRecord` / `CallResult` 新增审计字段均以 `= None` 追加在末尾，不破坏解包与现有调用方。
+3. **`google_interactions` 原生协议配置示例**（`/v1beta/interactions`）：
+   ```json
+   {
+     "google-interactions": {
+       "base_url": "https://generativelanguage.googleapis.com/v1beta/interactions",
+       "protocol": "google_interactions",
+       "auth_mode": "x-goog-api-key",
+       "secret_names": ["GEMINI_API_KEY"],
+       "timeout_s": 60,
+       "max_retries": 1
+     }
+   }
+   ```
+   - `protocol: "google_interactions"` 默认使用 `auth_mode: "x-goog-api-key"` 与 `store: true`，自动将 `messages` 映射为 `system_instruction` + `Step` 数组（`user_input` / `model_output`），将 `reasoning_effort` 映射为 `generation_config.thinking_level`、`response_format`（`json_schema` / `json_object`）映射为顶层 `response_format`，并静默忽略 `temperature` / `top_p` / `top_k`。
+4. **可选审计账本字段接入（`labels` / `fingerprint` / `interaction_id` / `usage_detail`）**：
+   ```python
+   from llm_client import LLMClient, compute_fingerprint
+
+   res = client.invoke_result(
+       "analyze",
+       "总结今日要点",
+       labels={"app": "qdii", "env": "prod"},  # 可选；允许 "" 空值，key 须以 [a-z] 开头
+   )
+   print(res.fingerprint)     # 16位纯内容 sha256（不含 date/role/slot/labels）
+   print(res.interaction_id)  # google_interactions 返回的 id，openai_chat 为 None
+   print(res.usage_detail)    # google_interactions 完整 raw usage dict
+   ```
 
 ---
 
 ## 1. 下游业务层如何接入
 
-`llm_client.py` 仅使用 Python 标准库（`dataclasses`, `http.client`, `json`, `os`, `re`, `socket`, `threading`, `time`, `urllib.*`, `pathlib`, `typing`），无需 `pip install`，也无需启动本地代理进程。
+`llm_client.py` 基于 Python 标准库与单一依赖 `requests>=2.32,<3`，无需启动本地代理进程。
 
 ### 引入模块
 任选一种方式：
-- **方式 A（推荐，同仓/相邻目录）**：将 `LLM_Client` 目录加入 `PYTHONPATH` 或 `sys.path`：
+- **方式 A（推荐，同仓/相邻目录）**：将 `LLM_Client` 目录加入 `PYTHONPATH` 或 `sys.path`（需在同一 Python 环境中安装 `requests>=2.32,<3`）：
   ```python
   import sys
   from pathlib import Path
@@ -20,7 +61,7 @@
 
   from llm_client import LLMClient
   ```
-- **方式 B（单文件拷贝）**：直接将 `llm_client.py` 复制到你的业务项目目录中导入。
+- **方式 B（单文件拷贝）**：直接将 `llm_client.py` 复制到你的业务项目目录中导入，并在你的项目中包含 `requests>=2.32,<3`。
 
 ### 各自维护配置
 `LLMClient` **不内置默认模型、URL 或全局配置文件路径**。每个业务项目在自己的目录下维护 `config/*.json`（参考 [config/models.example.json](config/models.example.json)），可按需通过 `"providers_file"` 指向一份共享的厂商定义文件（参考 [config/providers.example.json](config/providers.example.json)）。
@@ -39,7 +80,7 @@
       "auth_mode": "bearer",
       "secret_names": ["GATEWAY_API_KEY"],
       "timeout_s": 35,
-      "retry_on_transient": false
+      "max_retries": 0
     },
     "direct-provider-a": {
       "base_url": "https://example.invalid/v1/chat/completions",

@@ -1,9 +1,10 @@
-"""Standalone, zero-dependency, thread-safe LLM calling & failover kernel (v2.0)."""
+"""Standalone, thread-safe LLM calling & failover kernel (v2.1)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 import datetime
 from email.utils import parsedate_to_datetime
+import hashlib
 import http.client
 import json
 import math
@@ -14,10 +15,8 @@ import socket
 import threading
 import time
 from typing import Any, Callable, Iterable
-import urllib.error
-import urllib.request
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _READ_CHUNK_BYTES = 4096
@@ -25,15 +24,18 @@ _ERROR_READ_BYTES = 512
 ROTATE_KEY_CODES = frozenset({401, 402, 429})
 ABORT_CODES = frozenset({400, 422})
 _FORBIDDEN_PARAMS = frozenset({"tools", "tool_choice"})
+_PROTOCOLS = frozenset({"openai_chat", "google_interactions"})
+_AUTH_MODES = frozenset({"bearer", "x-goog-api-key"})
 
 _ALLOWED_CONFIG_KEYS = frozenset({"schema_version", "providers_file", "providers", "defaults", "roles"})
 _ALLOWED_PF_KEYS = frozenset({"schema_version", "providers"})
 _ALLOWED_DEFAULTS_KEYS = frozenset({"call_timeout_s", "params", "max_retries", "retry_backoff_s", "max_retry_wait_s"})
 _ALLOWED_PROVIDER_KEYS = frozenset({
-    "base_url", "auth_mode", "secret_names", "headers",
+    "base_url", "protocol", "auth_mode", "secret_names", "headers",
     "timeout_s", "max_retries", "retry_backoff_s", "max_retry_wait_s",
 })
 _ALLOWED_SLOT_KEYS = frozenset({"name", "provider", "model", "tier", "params"})
+_THREAD_LOCAL = threading.local()
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,9 @@ class AttemptRecord:
     status_code: int | None
     reason: str | None
     latency_s: float
+    usage_detail: dict[str, Any] | None = None
+    interaction_id: str | None = None
+    labels: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,10 @@ class CallResult:
     latency_s: float
     key_index: int | None
     attempts: tuple[AttemptRecord, ...]
+    fingerprint: str | None = None
+    usage_detail: dict[str, Any] | None = None
+    interaction_id: str | None = None
+    labels: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -77,41 +86,17 @@ class SlotHandle:
 
 class LLMClientError(Exception):
     """Base error for all LLMClient failures, carrying full attempt history."""
-
     def __init__(self, message: str = "", *, attempts: tuple[AttemptRecord, ...] = (), status_code: int | None = None) -> None:
         super().__init__(message)
-        self.attempts = attempts
-        self.status_code = status_code
+        self.attempts, self.status_code = attempts, status_code
 
-
-class ConfigError(LLMClientError):
-    """Invalid configuration, missing secrets, or fail-closed guard violation."""
-
-class BadRequestError(LLMClientError):
-    """Terminal 400/422 client payload error; aborts without key/slot fallback."""
-
-class ProviderDown(LLMClientError):
-    """Slot unavailable; triggers slot fallback or surfaces after all slots fail."""
-
-class ContentFilteredError(ProviderDown):
-    """Provider refused or filtered content; triggers slot fallback."""
-
-class EmptyResponseError(ProviderDown):
-    """Provider returned empty or whitespace-only content; triggers slot fallback."""
-
-class CapHit(LLMClientError):
-    """Terminal call_cap or max_paid_calls hit; aborts without slot fallback."""
-
-class WallTimeout(LLMClientError):
-    """Terminal max_wall_s timeout; aborts without slot fallback."""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(newurl, code, f"Redirect {code} disallowed", headers, fp)
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect())
+class ConfigError(LLMClientError): """Invalid config, missing secrets/dependency, or fail-closed guard violation."""
+class BadRequestError(LLMClientError): """Terminal 400/422 payload error; aborts without key/slot fallback."""
+class ProviderDown(LLMClientError): """Slot unavailable; triggers slot fallback or surfaces after all slots fail."""
+class ContentFilteredError(ProviderDown): """Provider refused/filtered content; triggers slot fallback."""
+class EmptyResponseError(ProviderDown): """Provider returned empty/whitespace content; triggers slot fallback."""
+class CapHit(LLMClientError): """Terminal call_cap or max_paid_calls hit; aborts without slot fallback."""
+class WallTimeout(LLMClientError): """Terminal max_wall_s timeout; aborts without slot fallback."""
 
 
 def scrub(text: str) -> str:
@@ -119,16 +104,39 @@ def scrub(text: str) -> str:
     text = re.sub(r"(?i)(bearer\s+)([A-Za-z0-9._\-+/=]{8,})", r"\1[REDACTED]", text)
     text = re.sub(r"AIza[0-9A-Za-z_\-]{16,}", "[REDACTED]", text)
     return re.sub(
-        r"(?i)((?:api[_-]?key|secret|token|password|authorization)[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9._\-+/=]{12,})",
-        r"\1[REDACTED]",
-        text,
+        r"(?i)((?:x-goog-api-key|api[_-]?key|secret|token|password|authorization)[\"']?\s*[:=]\s*[\"']?)([A-Za-z0-9._\-+/=]{8,})",
+        r"\1[REDACTED]", text,
     )
 
 
+def compute_fingerprint(model: str, messages: list[dict[str, Any]], params: dict[str, Any] | None = None) -> str:
+    """Compute a deterministic 16-hex-char content-only sha256 fingerprint for audit."""
+    encoded = json.dumps({"model": model, "messages": messages, "params": params or {}}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 # ---------------------------------------------------------------------------
-# Section 1: Protocol Transport
+# Section 1: Protocol Transport (requests)
 # ---------------------------------------------------------------------------
 
+def _import_requests() -> tuple[Any, Any]:
+    try:
+        import requests
+        from requests.adapters import HTTPAdapter
+    except ImportError as exc:
+        raise ConfigError("Missing dependency 'requests'. Install with: pip install -r requirements.txt") from exc
+    return requests, HTTPAdapter
+
+def _get_session() -> tuple[Any, Any]:
+    requests, HTTPAdapter = _import_requests()
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(max_retries=0)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _THREAD_LOCAL.session = sess
+    return sess, requests
 
 def _safe_close(obj: Any) -> None:
     try:
@@ -136,9 +144,9 @@ def _safe_close(obj: Any) -> None:
     except Exception:
         pass
 
-
-def _set_sock_timeout(fp: Any, timeout_s: float) -> None:
-    """Best-effort raw socket timeout update; no-op for mocks."""
+def _set_sock_timeout(raw_resp: Any, timeout_s: float) -> None:
+    """Best-effort raw socket timeout update on urllib3 HTTPResponse; no-op for mocks."""
+    fp = getattr(raw_resp, "_fp", None)
     inner = getattr(fp, "fp", None) or fp
     raw = getattr(inner, "raw", None)
     sock = getattr(raw, "_sock", None) if raw is not None else None
@@ -148,22 +156,23 @@ def _set_sock_timeout(fp: Any, timeout_s: float) -> None:
         except OSError:
             pass
 
-
 def _parse_usage(raw_usage: Any) -> dict[str, int] | None:
     if not isinstance(raw_usage, dict):
         return None
-    parsed = {
-        str(k): int(v) for k, v in raw_usage.items()
-        if isinstance(v, (int, float)) and not isinstance(v, bool)
-    }
-    if "prompt_tokens" not in parsed and "input_tokens" in parsed:
-        parsed["prompt_tokens"] = parsed.pop("input_tokens")
-    if "completion_tokens" not in parsed and "output_tokens" in parsed:
-        parsed["completion_tokens"] = parsed.pop("output_tokens")
+    parsed = {str(k): int(v) for k, v in raw_usage.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    if "prompt_tokens" not in parsed:
+        for alias in ("input_tokens", "total_input_tokens"):
+            if alias in parsed:
+                parsed["prompt_tokens"] = parsed.pop(alias)
+                break
+    if "completion_tokens" not in parsed:
+        for alias in ("output_tokens", "total_output_tokens"):
+            if alias in parsed:
+                parsed["completion_tokens"] = parsed.pop(alias)
+                break
     if "total_tokens" not in parsed and "prompt_tokens" in parsed and "completion_tokens" in parsed:
         parsed["total_tokens"] = parsed["prompt_tokens"] + parsed["completion_tokens"]
     return parsed or None
-
 
 def _attempt_timeout(timeout_s: float, deadline: float | None, attempts: list[AttemptRecord]) -> float:
     if deadline is None:
@@ -173,32 +182,33 @@ def _attempt_timeout(timeout_s: float, deadline: float | None, attempts: list[At
         raise WallTimeout("Exceeded max_wall_s", attempts=tuple(attempts))
     return min(float(timeout_s), rem)
 
-
-def _read_bounded(
-    resp: Any, attempt_deadline: float, wall_deadline: float | None, max_bytes: int = _MAX_RESPONSE_BYTES
-) -> bytes:
-    """Read response body in chunks under absolute attempt/wall deadlines and byte cap."""
+def _read_bounded(resp: Any, attempt_deadline: float, wall_deadline: float | None, max_bytes: int = _MAX_RESPONSE_BYTES) -> bytes:
+    """Read streamed response chunks under absolute deadlines, dynamic socket timeout, and byte cap."""
     chunks: list[bytes] = []
     total = 0
-    read_fn = resp.read1 if (callable(getattr(type(resp), "read1", None)) or "read1" in getattr(resp, "__dict__", ())) else resp.read
-    while True:
+    def _check_rem() -> None:
         now = time.monotonic()
         rem = attempt_deadline - now
         if rem <= 0:
             _safe_close(resp)
-            if wall_deadline is not None and now >= wall_deadline:
-                raise WallTimeout("Exceeded max_wall_s")
-            raise TimeoutError("Exceeded attempt timeout_s")
-        _set_sock_timeout(resp, rem)
+            raise WallTimeout("Exceeded max_wall_s") if (wall_deadline is not None and now >= wall_deadline) else TimeoutError("Exceeded attempt timeout_s")
+        _set_sock_timeout(getattr(resp, "raw", None), rem)
+
+    _check_rem()
+    it = resp.iter_content(chunk_size=_READ_CHUNK_BYTES)
+    while True:
+        _check_rem()
         try:
-            chunk = read_fn(_READ_CHUNK_BYTES)
+            chunk = next(it)
+        except StopIteration:
+            break
         except (TimeoutError, socket.timeout) as exc:
             _safe_close(resp)
             if wall_deadline is not None and time.monotonic() >= wall_deadline:
                 raise WallTimeout("Exceeded max_wall_s") from exc
             raise
         if not chunk:
-            break
+            continue
         total += len(chunk)
         if total > max_bytes:
             _safe_close(resp)
@@ -206,32 +216,49 @@ def _read_bounded(
         chunks.append(chunk)
     return b"".join(chunks)
 
-
-def _parse_chat_response(raw_bytes: bytes) -> tuple[str, str | None, dict[str, int] | None]:
-    """Decode and validate an OpenAI-compatible chat completion JSON payload."""
-    try:
-        raw = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-    except ValueError as e:
-        raise ProviderDown(f"Invalid JSON response: {scrub(str(e))}", status_code=200) from e
-
-    choices = raw.get("choices") if isinstance(raw, dict) else None
+def _parse_chat_response(raw: dict[str, Any]) -> tuple[str, str | None, dict[str, int] | None, dict[str, Any] | None, str | None]:
+    choices = raw.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise EmptyResponseError("Empty or invalid choices in response", status_code=200)
-
     choice = choices[0]
-    msg = choice.get("message") or {}
-    if not isinstance(msg, dict):
-        msg = {}
-    finish = choice.get("finish_reason")
-    refusal = msg.get("refusal")
-    content = msg.get("content")
+    msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    finish, refusal, content = choice.get("finish_reason"), msg.get("refusal"), msg.get("content")
     text = content if isinstance(content, str) else ""
     if finish == "content_filter" or (isinstance(refusal, str) and refusal.strip()):
         raise ContentFilteredError(f"Content filtered/refused (finish_reason={finish})", status_code=200)
     if not text.strip():
         raise EmptyResponseError(f"Empty content (finish_reason={finish})", status_code=200)
-    return text, finish, _parse_usage(raw.get("usage"))
+    return text, finish, _parse_usage(raw.get("usage")), None, None
 
+def _parse_interactions_response(raw: dict[str, Any]) -> tuple[str, str | None, dict[str, int] | None, dict[str, Any] | None, str | None]:
+    interaction_id = raw.get("id") if isinstance(raw.get("id"), str) else None
+    status = raw.get("status") if isinstance(raw.get("status"), str) else None
+    if status == "failed":
+        err = raw.get("error") or {}
+        err_msg = scrub(json.dumps(err, ensure_ascii=False)) if isinstance(err, dict) else scrub(str(err))
+        if any(k in err_msg.lower() for k in ("safety", "recitation", "language", "content_filter", "blocked")):
+            raise ContentFilteredError(f"Interaction filtered/failed: {err_msg}", status_code=200)
+        raise ProviderDown(f"Interaction failed: {err_msg}", status_code=200)
+    parts: list[str] = []
+    for step in raw.get("steps") or []:
+        if isinstance(step, dict) and step.get("type") == "model_output":
+            for item in step.get("content") or []:
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+    text = "".join(parts) or (raw.get("output_text") if isinstance(raw.get("output_text"), str) else "")
+    if not text.strip():
+        raise EmptyResponseError(f"Empty interaction output (status={status})", status_code=200)
+    raw_usage = raw.get("usage") if isinstance(raw.get("usage"), dict) else None
+    return text, status, _parse_usage(raw_usage), raw_usage, interaction_id
+
+def _parse_response(protocol: str, raw_bytes: bytes) -> tuple[str, str | None, dict[str, int] | None, dict[str, Any] | None, str | None]:
+    try:
+        raw = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except ValueError as e:
+        raise ProviderDown(f"Invalid JSON response: {scrub(str(e))}", status_code=200) from e
+    if not isinstance(raw, dict):
+        raise ProviderDown("Invalid JSON object response", status_code=200)
+    return _parse_interactions_response(raw) if protocol == "google_interactions" else _parse_chat_response(raw)
 
 def _parse_retry_after(header_val: str | None) -> float | None:
     """Parse RFC 9110 Retry-After (integer seconds or HTTP-date); None if invalid."""
@@ -250,105 +277,120 @@ def _parse_retry_after(header_val: str | None) -> float | None:
         dt = dt.replace(tzinfo=datetime.timezone.utc)
     return max(0.0, (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
 
+def _read_error_snippet(resp: Any, timeout_s: float, deadline: float | None) -> str:
+    try:
+        rem = (deadline - time.monotonic()) if deadline is not None else float(timeout_s)
+        if deadline is not None and rem <= 0:
+            return ""
+        raw_obj = getattr(resp, "raw", None)
+        _set_sock_timeout(raw_obj, min(max(rem, 0.05), 2.0))
+        if raw_obj is not None and hasattr(raw_obj, "read"):
+            raw_b = raw_obj.read(_ERROR_READ_BYTES, decode_content=True)
+        else:
+            raw_b = (getattr(resp, "content", b"") or b"")[:_ERROR_READ_BYTES]
+        if raw_b:
+            return f" | {scrub(raw_b[:300].decode('utf-8', errors='replace'))}"
+    except Exception:
+        pass
+    return ""
 
 def _send_once(
-    opener: urllib.request.OpenerDirector, base_url: str, data: bytes, headers: dict[str, str],
-    timeout_s: float, deadline: float | None, role: str, slot_name: str, provider_name: str,
-    model: str, tier: str, key_index: int | None, attempts: list[AttemptRecord],
+    base_url: str, protocol: str, data: bytes, headers: dict[str, str], timeout_s: float, deadline: float | None,
+    role: str, slot_name: str, provider_name: str, model: str, tier: str, key_index: int | None,
+    attempts: list[AttemptRecord], labels: dict[str, str] | None,
 ) -> tuple[CallResult | None, dict[str, Any] | None]:
-    """Execute one stateless HTTP POST and normalize failures into protocol signals."""
-    def _rec(ok: bool, etype: str | None, code: int | None, reason: str | None, lat: float) -> None:
-        attempts.append(AttemptRecord(role, slot_name, provider_name, model, tier, key_index, ok, etype, code, reason, lat))
+    """Execute one stateless HTTP POST via requests.Session and normalize protocol signals."""
+    def _rec(ok: bool, etype: str | None, code: int | None, reason: str | None, lat: float,
+             usage_detail: dict[str, Any] | None = None, interaction_id: str | None = None) -> None:
+        attempts.append(AttemptRecord(
+            role, slot_name, provider_name, model, tier, key_index, ok, etype, code, reason, lat,
+            usage_detail=usage_detail, interaction_id=interaction_id, labels=labels,
+        ))
 
     cur_timeout = _attempt_timeout(timeout_s, deadline, attempts)
-    req = urllib.request.Request(base_url, data=data, headers=headers, method="POST")
+    sess, requests = _get_session()
     t0 = time.monotonic()
     attempt_deadline = min(t0 + float(timeout_s), deadline) if deadline is not None else t0 + float(timeout_s)
+    resp = None
     try:
-        with opener.open(req, timeout=cur_timeout) as resp:
-            raw_bytes = _read_bounded(resp, attempt_deadline, deadline)
-        latency = round(time.monotonic() - t0, 4)
-        text, finish, usage = _parse_chat_response(raw_bytes)
-        _rec(True, None, 200, None, latency)
+        resp = sess.post(base_url, data=data, headers=headers, timeout=cur_timeout, allow_redirects=False, stream=True)
+        code = int(resp.status_code)
+        if 300 <= code < 400:
+            reason = f"HTTP {code}: Redirect disallowed"
+            _rec(False, "ProviderDown", code, reason, round(time.monotonic() - t0, 4))
+            return None, {"retryable": False, "auth_failed": False, "retry_after_s": None, "status_code": code, "reason": reason}
+        if code >= 400:
+            lat = round(time.monotonic() - t0, 4)
+            hdrs = getattr(resp, "headers", None) or {}
+            retry_after_s = _parse_retry_after(hdrs.get("Retry-After"))
+            reason = f"HTTP {code}: {scrub(getattr(resp, 'reason', '') or '')}{_read_error_snippet(resp, timeout_s, deadline)}"
+            if code in ABORT_CODES:
+                _rec(False, "BadRequestError", code, reason, lat)
+                raise BadRequestError(reason, attempts=tuple(attempts), status_code=code)
+            auth_failed = code in (401, 402)
+            retryable = code == 429 or code == 408 or (500 <= code < 600)
+            _rec(False, "RotateKey" if auth_failed else "ProviderDown", code, reason, lat)
+            return None, {"retryable": retryable, "auth_failed": auth_failed, "retry_after_s": retry_after_s, "status_code": code, "reason": reason}
+
+        raw_bytes = _read_bounded(resp, attempt_deadline, deadline)
+        lat = round(time.monotonic() - t0, 4)
+        text, finish, usage, usage_detail, interaction_id = _parse_response(protocol, raw_bytes)
+        _rec(True, None, code, None, lat, usage_detail=usage_detail, interaction_id=interaction_id)
         return CallResult(
             text=text, role=role, slot=slot_name, provider=provider_name, model=model, tier=tier,
-            finish_reason=finish, usage=usage, latency_s=latency, key_index=key_index, attempts=tuple(attempts),
+            finish_reason=finish, usage=usage, latency_s=lat, key_index=key_index, attempts=tuple(attempts),
+            usage_detail=usage_detail, interaction_id=interaction_id, labels=labels,
         ), None
-
     except WallTimeout as e:
         _rec(False, "WallTimeout", None, str(e), round(time.monotonic() - t0, 4))
         raise WallTimeout(str(e), attempts=tuple(attempts)) from e
     except ProviderDown as e:
         _rec(False, type(e).__name__, 200, str(e), round(time.monotonic() - t0, 4))
         raise type(e)(str(e), attempts=tuple(attempts), status_code=200) from e
-    except urllib.error.HTTPError as e:
-        latency = round(time.monotonic() - t0, 4)
-        retry_after_s = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
-        body_snip = ""
-        try:
-            rem = (deadline - time.monotonic()) if deadline is not None else float(timeout_s)
-            if deadline is None or rem > 0:
-                _set_sock_timeout(getattr(e, "fp", None), min(max(rem, 0.05), 2.0))
-                raw_b = e.read(_ERROR_READ_BYTES)
-                if raw_b:
-                    body_snip = f" | {scrub(raw_b[:300].decode('utf-8', errors='replace'))}"
-        except Exception:
-            pass
-        finally:
-            _safe_close(e)
-        reason = f"HTTP {e.code}: {scrub(e.reason or '')}{body_snip}"
-        if e.code in ABORT_CODES:
-            _rec(False, "BadRequestError", e.code, reason, latency)
-            raise BadRequestError(reason, attempts=tuple(attempts), status_code=e.code) from e
-        auth_failed = e.code in (401, 402)
-        retryable = e.code == 429 or e.code == 408 or (500 <= e.code < 600)
-        _rec(False, "RotateKey" if auth_failed else "ProviderDown", e.code, reason, latency)
-        return None, {
-            "retryable": retryable, "auth_failed": auth_failed,
-            "retry_after_s": retry_after_s, "status_code": e.code, "reason": reason,
-        }
-    except (OSError, http.client.HTTPException) as e:
-        latency = round(time.monotonic() - t0, 4)
+    except BadRequestError:
+        raise
+    except (requests.RequestException, OSError, http.client.HTTPException) as e:
+        lat = round(time.monotonic() - t0, 4)
         if deadline is not None and time.monotonic() >= deadline:
-            _rec(False, "WallTimeout", None, "Exceeded max_wall_s", latency)
+            _rec(False, "WallTimeout", None, "Exceeded max_wall_s", lat)
             raise WallTimeout("Exceeded max_wall_s", attempts=tuple(attempts)) from e
         reason = f"Net/timeout: {scrub(str(e))}"
-        _rec(False, "ProviderDown", None, reason, latency)
+        _rec(False, "ProviderDown", None, reason, lat)
         return None, {"retryable": True, "auth_failed": False, "retry_after_s": None, "status_code": None, "reason": reason}
+    finally:
+        if resp is not None:
+            _safe_close(resp)
 
 
 # ---------------------------------------------------------------------------
-# Section 2: Policy Router
+# Section 2: Policy Router & Native Protocol Adapters
 # ---------------------------------------------------------------------------
-
 
 def _execute_slot_http(
-    base_url: str, data: bytes, base_headers: dict[str, str], secrets: list[str],
+    base_url: str, protocol: str, auth_mode: str, data: bytes, base_headers: dict[str, str], secrets: list[str],
     timeout_s: float, max_retries: int, retry_backoff_s: float, max_retry_wait_s: float,
     deadline: float | None, role: str, slot_name: str, provider_name: str,
-    model: str, tier: str, start_key_index: int = 0,
+    model: str, tier: str, start_key_index: int = 0, labels: dict[str, str] | None = None,
 ) -> CallResult:
     """Unified key-rotation and config-driven retry engine shared by invoke_slot & call."""
     n_sec = len(secrets)
     start = start_key_index % n_sec
     attempts: list[AttemptRecord] = []
-    last_err = ""
-    last_code: int | None = None
-
+    last_err, last_code = "", None
     for offset in range(n_sec):
         idx = (start + offset) % n_sec
         is_last_key = offset == n_sec - 1
-        hdrs = {**base_headers, "Authorization": f"Bearer {secrets[idx]}"}
+        auth_hdr = {"x-goog-api-key": secrets[idx]} if auth_mode == "x-goog-api-key" else {"Authorization": f"Bearer {secrets[idx]}"}
+        hdrs = {**base_headers, **auth_hdr}
         for attempt in range(max_retries + 1):
             res, sig = _send_once(
-                _OPENER, base_url, data, hdrs, timeout_s, deadline,
-                role, slot_name, provider_name, model, tier, idx, attempts,
+                base_url, protocol, data, hdrs, timeout_s, deadline,
+                role, slot_name, provider_name, model, tier, idx, attempts, labels,
             )
             if res is not None:
                 return res
             assert sig is not None
             last_err, last_code = sig["reason"], sig["status_code"]
-
             if sig["auth_failed"] or (last_code == 429 and not is_last_key):
                 break
             if sig["retryable"] and attempt < max_retries:
@@ -360,20 +402,91 @@ def _execute_slot_http(
                     time.sleep(wait_s)
                 continue
             raise ProviderDown(last_err, attempts=tuple(attempts), status_code=last_code)
-
     raise ProviderDown(last_err, attempts=tuple(attempts), status_code=last_code)
 
+def _normalize_google_labels(labels: dict[str, str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in labels.items():
+        nk = re.sub(r"[^a-z0-9_-]", "_", k.strip().lower())[:63]
+        if not nk or not ("a" <= nk[0] <= "z"):
+            raise BadRequestError(f"Invalid Google Interactions label key {k!r}: must start with [a-z]")
+        out[nk] = re.sub(r"[^a-z0-9_-]", "_", v.strip().lower())[:63]
+    return out
+
+def _translate_google_response_format(rf: Any) -> dict[str, Any]:
+    if not isinstance(rf, dict):
+        raise BadRequestError("response_format must be a dict")
+    rtype = rf.get("type")
+    if rtype == "json_schema":
+        js = rf.get("json_schema")
+        schema = js.get("schema") if isinstance(js, dict) else None
+        if not isinstance(schema, dict):
+            raise BadRequestError("response_format.json_schema.schema must be a dict")
+        return {"type": "text", "mime_type": "application/json", "schema": schema}
+    if rtype == "json_object":
+        return {"type": "text", "mime_type": "application/json"}
+    if rtype == "text":
+        return dict(rf)
+    raise BadRequestError(f"Unsupported response_format type for google_interactions: {rtype!r}")
+
+def _build_google_interactions_body(
+    model: str, msgs: list[dict[str, Any]], merged_params: dict[str, Any], labels: dict[str, str] | None,
+) -> dict[str, Any]:
+    sys_parts: list[str] = []
+    steps: list[dict[str, Any]] = []
+    for m in msgs:
+        role, content = m.get("role"), m.get("content")
+        if role == "system":
+            if isinstance(content, str) and content:
+                sys_parts.append(content)
+            elif isinstance(content, list):
+                sys_parts.extend(str(c.get("text", "")) for c in content if isinstance(c, dict))
+        elif role in ("user", "assistant", "model"):
+            stype = "user_input" if role == "user" else "model_output"
+            steps.append({"type": stype, "content": content if isinstance(content, list) else [{"type": "text", "text": "" if content is None else str(content)}]})
+        else:
+            raise BadRequestError(f"Unsupported message role for google_interactions: {role!r}")
+    if not steps:
+        raise BadRequestError("google_interactions requires at least one non-system message")
+
+    body: dict[str, Any] = {"model": model, "input": steps, "store": True}
+    if sys_parts:
+        body["system_instruction"] = "\n\n".join(sys_parts)
+    gen_cfg: dict[str, Any] = {}
+    for k, v in merged_params.items():
+        if v is None or k in ("temperature", "top_p", "top_k"):
+            continue
+        if k == "thinking_level" or (k == "reasoning_effort" and "thinking_level" not in merged_params):
+            gen_cfg["thinking_level"] = v
+        elif k in ("max_output_tokens", "max_tokens") and (k == "max_output_tokens" or "max_output_tokens" not in merged_params):
+            gen_cfg["max_output_tokens"] = v
+        elif k in ("stop_sequences", "stop") and (k == "stop_sequences" or "stop_sequences" not in merged_params):
+            gen_cfg["stop_sequences"] = [v] if isinstance(v, str) else list(v)
+        elif k in ("seed", "thinking_summaries"):
+            gen_cfg[k] = v
+        elif k == "response_format":
+            body["response_format"] = _translate_google_response_format(v)
+        elif k in ("previous_interaction_id", "store", "service_tier", "cache_control"):
+            body[k] = v
+        elif k not in ("reasoning_effort", "max_tokens", "stop"):
+            raise BadRequestError(f"Unsupported parameter for google_interactions: {k!r}")
+    if gen_cfg:
+        body["generation_config"] = gen_cfg
+    if labels:
+        body["labels"] = _normalize_google_labels(labels)
+    return body
 
 def _build_payload(
-    model: str, msgs: list[dict[str, Any]], merged_params: dict[str, Any], custom_headers: dict[str, str],
+    protocol: str, model: str, msgs: list[dict[str, Any]], merged_params: dict[str, Any],
+    custom_headers: dict[str, str], labels: dict[str, str] | None = None,
 ) -> tuple[bytes, dict[str, str]]:
-    body: dict[str, Any] = {"model": model, "messages": msgs}
-    for k, v in merged_params.items():
-        if v is not None:
-            body[k] = v
+    if protocol == "google_interactions":
+        body = _build_google_interactions_body(model, msgs, merged_params, labels)
+    else:
+        body = {"model": model, "messages": msgs, **{k: v for k, v in merged_params.items() if v is not None}}
     base_headers: dict[str, str] = {"Content-Type": "application/json"}
     for k, v in custom_headers.items():
-        if k.lower() != "authorization":
+        if k.lower() not in ("authorization", "x-goog-api-key"):
             base_headers[k] = v
     return json.dumps(body).encode("utf-8"), base_headers
 
@@ -382,12 +495,10 @@ def _build_payload(
 # Section 3: Config & Secret Adapter
 # ---------------------------------------------------------------------------
 
-
 def _check_unknown_keys(d: dict[str, Any], allowed: frozenset[str], ctx: str) -> None:
     unknown = sorted(set(d.keys()) - allowed)
     if unknown:
         raise ConfigError(f"Unknown key(s) in {ctx}: {', '.join(unknown)}")
-
 
 def _resolve_secrets_path(path: str | Path | None) -> Path | None:
     if path is not None:
@@ -395,19 +506,12 @@ def _resolve_secrets_path(path: str | Path | None) -> Path | None:
     env_file = os.environ.get("LLM_SECRETS_FILE")
     return Path(env_file) if env_file else None
 
-
 def load_secrets(secret_names: list[str], path: str | Path | None = None) -> list[str]:
     """Load exact secret_names in order with env > file priority and deduplication."""
     if not secret_names:
         return []
-    env_vals: dict[str, str] = {}
-    for name in secret_names:
-        if name:
-            val = (os.environ.get(name) or "").strip()
-            if val:
-                env_vals[name] = val
+    env_vals = {n: (os.environ.get(n) or "").strip() for n in secret_names if n and (os.environ.get(n) or "").strip()}
     missing = {n for n in secret_names if n and n not in env_vals}
-
     file_map: dict[str, str] = {}
     sec_path = _resolve_secrets_path(path) if missing else None
     if sec_path is not None:
@@ -416,16 +520,13 @@ def load_secrets(secret_names: list[str], path: str | Path | None = None) -> lis
                 pat = re.compile(r"^\s*(?:export\s+)?([A-Za-z0-9._-]+)\s*=\s*(.+?)\s*$")
                 for line in sec_path.read_text(encoding="utf-8", errors="replace").splitlines():
                     m = pat.match(line)
-                    if not m or m.group(1) not in missing or m.group(1) in file_map:
-                        continue
-                    raw = m.group(2).strip()
-                    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
-                        raw = raw[1:-1].strip()
-                    if raw:
-                        file_map[m.group(1)] = raw
+                    if m and m.group(1) in missing and m.group(1) not in file_map:
+                        raw = m.group(2).strip()
+                        raw = raw[1:-1].strip() if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"') else raw
+                        if raw:
+                            file_map[m.group(1)] = raw
         except OSError:
             pass
-
     seen: set[str] = set()
     result: list[str] = []
     for name in secret_names:
@@ -435,6 +536,17 @@ def load_secrets(secret_names: list[str], path: str | Path | None = None) -> lis
             result.append(val)
     return result
 
+def _validate_labels(labels: Any) -> dict[str, str] | None:
+    if labels is None:
+        return None
+    if not isinstance(labels, dict):
+        raise BadRequestError("labels must be a dict[str, str]")
+    clean: dict[str, str] = {}
+    for k, v in labels.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+            raise BadRequestError("labels must map non-empty str keys to str values")
+        clean[k] = v
+    return clean or None
 
 def _validate_params(params: Any, ctx: str, *, runtime: bool = False) -> dict[str, Any]:
     if params is None:
@@ -444,11 +556,8 @@ def _validate_params(params: Any, ctx: str, *, runtime: bool = False) -> dict[st
     bad = _FORBIDDEN_PARAMS.intersection(params.keys())
     if bad:
         msg = f"tools/tool_choice is a Non-Goal ({', '.join(sorted(bad))})"
-        if runtime:
-            raise ValueError(msg)
-        raise ConfigError(msg)
+        raise ValueError(msg) if runtime else ConfigError(msg)
     return dict(params)
-
 
 def _build_messages(prompt: str | None, system: str | None, messages: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     if (prompt is None) == (messages is None):
@@ -463,20 +572,16 @@ def _build_messages(prompt: str | None, system: str | None, messages: list[dict[
     assert prompt is not None
     return ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
 
-
 def _validate_timeout(raw: Any, ctx: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
         raise ConfigError(f"Invalid {ctx}: {raw!r} (must be finite number > 0)")
     return float(raw)
 
-
 def _validate_nonneg(raw: Any, ctx: str, *, allow_float: bool = True) -> Any:
     ok_type = (int, float) if allow_float else int
     if isinstance(raw, bool) or not isinstance(raw, ok_type) or (allow_float and not math.isfinite(raw)) or raw < 0:
-        kind = "finite number >= 0" if allow_float else "int >= 0"
-        raise ConfigError(f"Invalid {ctx}: {raw!r} (must be {kind})")
+        raise ConfigError(f"Invalid {ctx}: {raw!r} (must be {'finite number >= 0' if allow_float else 'int >= 0'})")
     return float(raw) if allow_float else raw
-
 
 def _resolve_timeout(pcfg: dict[str, Any], defaults: dict[str, Any]) -> float:
     if pcfg.get("timeout_s") is not None:
@@ -492,17 +597,23 @@ def _resolve_timeout(pcfg: dict[str, Any], defaults: dict[str, Any]) -> float:
         return _validate_timeout(val, "LLM_CALL_TIMEOUT_S")
     raise ConfigError("Timeout required: set provider.timeout_s, defaults.call_timeout_s, or LLM_CALL_TIMEOUT_S")
 
-
 def _resolve_retry_policy(pcfg: dict[str, Any], defaults: dict[str, Any]) -> tuple[int, float, float]:
     def _pick(key: str, default: Any) -> Any:
         return pcfg[key] if pcfg.get(key) is not None else (defaults[key] if defaults.get(key) is not None else default)
-
     return (
         _validate_nonneg(_pick("max_retries", 1), "max_retries", allow_float=False),
         _validate_nonneg(_pick("retry_backoff_s", 2.0), "retry_backoff_s"),
         _validate_nonneg(_pick("max_retry_wait_s", 30.0), "max_retry_wait_s"),
     )
 
+def _resolve_protocol_auth(pcfg: dict[str, Any], ctx: str) -> tuple[str, str]:
+    protocol = str(pcfg.get("protocol") or "openai_chat")
+    if protocol not in _PROTOCOLS:
+        raise ConfigError(f"Unsupported protocol {protocol!r} for {ctx}")
+    auth_mode = str(pcfg.get("auth_mode") or ("x-goog-api-key" if protocol == "google_interactions" else "bearer"))
+    if auth_mode not in _AUTH_MODES:
+        raise ConfigError(f"Unsupported auth_mode {auth_mode!r} for {ctx}")
+    return protocol, auth_mode
 
 def _validate_headers(raw_headers: Any, ctx: str) -> dict[str, str]:
     if raw_headers is None:
@@ -516,14 +627,11 @@ def _validate_headers(raw_headers: Any, ctx: str) -> dict[str, str]:
         clean[k] = v
     return clean
 
-
 def _validate_provider_static(pcfg: dict[str, Any], ctx: str) -> None:
     _check_unknown_keys(pcfg, _ALLOWED_PROVIDER_KEYS, ctx)
     if not str(pcfg.get("base_url") or "").strip():
         raise ConfigError(f"Missing base_url for {ctx}")
-    auth_mode = str(pcfg.get("auth_mode") or "bearer")
-    if auth_mode != "bearer":
-        raise ConfigError(f"Unsupported auth_mode {auth_mode!r} for {ctx}")
+    _resolve_protocol_auth(pcfg, ctx)
     _validate_headers(pcfg.get("headers"), ctx)
     for k, fn in (("timeout_s", lambda v: _validate_timeout(v, f"{ctx}.timeout_s")),
                   ("max_retries", lambda v: _validate_nonneg(v, f"{ctx}.max_retries", allow_float=False)),
@@ -535,12 +643,10 @@ def _validate_provider_static(pcfg: dict[str, Any], ctx: str) -> None:
     if not isinstance(snames, list) or not snames or not all(isinstance(x, str) and x for x in snames):
         raise ConfigError(f"{ctx} requires non-empty secret_names list")
 
-
 def _check_sv(data: dict[str, Any], label: str) -> None:
     sv = data.get("schema_version", 1)
     if isinstance(sv, bool) or sv != 1:
         raise ConfigError(f"Unsupported schema_version in {label}: {sv}")
-
 
 def _load_json_file(path: Path, label: str) -> dict[str, Any]:
     try:
@@ -552,7 +658,6 @@ def _load_json_file(path: Path, label: str) -> dict[str, Any]:
     _check_sv(data, label)
     return data
 
-
 def _merge_providers(base: dict[str, dict[str, Any]], override: dict[str, Any]) -> dict[str, dict[str, Any]]:
     merged = {k: dict(v) for k, v in base.items()}
     for pname, pcfg in override.items():
@@ -561,30 +666,36 @@ def _merge_providers(base: dict[str, dict[str, Any]], override: dict[str, Any]) 
         merged[pname] = {**merged.get(pname, {}), **pcfg}
     return merged
 
+def _with_fingerprint(res: CallResult, fingerprint: str, attempts: tuple[AttemptRecord, ...] | None = None) -> CallResult:
+    return CallResult(
+        text=res.text, role=res.role, slot=res.slot, provider=res.provider, model=res.model,
+        tier=res.tier, finish_reason=res.finish_reason, usage=res.usage, latency_s=res.latency_s,
+        key_index=res.key_index, attempts=res.attempts if attempts is None else attempts,
+        fingerprint=fingerprint, usage_detail=res.usage_detail, interaction_id=res.interaction_id, labels=res.labels,
+    )
 
 def call(
     prompt: str | None = None, *, model: str, provider_cfg: dict[str, Any], system: str | None = None,
     messages: list[dict[str, Any]] | None = None, params: dict[str, Any] | None = None, timeout_s: float,
     secrets_path: str | Path | None = None, slot_name: str = "direct", provider_name: str = "direct",
     tier: str = "free", role: str = "direct", start_key_index: int = 0, deadline: float | None = None,
+    labels: dict[str, str] | None = None,
 ) -> CallResult:
-    """Stateless OpenAI-compatible chat completion call with explicit key rotation."""
+    """Stateless protocol-aware LLM call with explicit key rotation and fingerprint."""
     if not isinstance(provider_cfg, dict):
         raise ConfigError("provider_cfg must be a dict")
     _check_unknown_keys(provider_cfg, _ALLOWED_PROVIDER_KEYS, f"providers.{provider_name}")
     base_url = str(provider_cfg.get("base_url") or "").strip()
     if not base_url:
         raise ProviderDown("Missing provider base_url")
-    auth_mode = str(provider_cfg.get("auth_mode") or "bearer")
-    if auth_mode != "bearer":
-        raise ConfigError(f"Unsupported auth_mode: {auth_mode!r}")
-
+    protocol, auth_mode = _resolve_protocol_auth(provider_cfg, f"providers.{provider_name}")
     clean_timeout = _validate_timeout(timeout_s, "call.timeout_s")
     max_retries, retry_backoff_s, max_retry_wait_s = _resolve_retry_policy(provider_cfg, {})
-    clean_params = _validate_params(params, "call", runtime=True)
+    clean_params, clean_labels = _validate_params(params, "call", runtime=True), _validate_labels(labels)
     custom_headers = _validate_headers(provider_cfg.get("headers"), provider_name)
     msgs = _build_messages(prompt, system, messages)
-    data, base_headers = _build_payload(model, msgs, clean_params, custom_headers)
+    fp = compute_fingerprint(model, msgs, clean_params)
+    data, base_headers = _build_payload(protocol, model, msgs, clean_params, custom_headers, clean_labels)
 
     secret_names = provider_cfg.get("secret_names")
     if not isinstance(secret_names, list) or not secret_names:
@@ -592,11 +703,11 @@ def call(
     secrets = load_secrets([str(s) for s in secret_names], path=secrets_path)
     if not secrets:
         raise ProviderDown(f"No secrets resolved for {secret_names}")
-
-    return _execute_slot_http(
-        base_url, data, base_headers, secrets, clean_timeout, max_retries, retry_backoff_s,
-        max_retry_wait_s, deadline, role, slot_name, provider_name, model, tier, start_key_index,
+    res = _execute_slot_http(
+        base_url, protocol, auth_mode, data, base_headers, secrets, clean_timeout, max_retries, retry_backoff_s,
+        max_retry_wait_s, deadline, role, slot_name, provider_name, model, tier, start_key_index, clean_labels,
     )
+    return _with_fingerprint(res, fp)
 
 
 class LLMClient:
@@ -610,8 +721,7 @@ class LLMClient:
         base_dir: Path | None = None
         if isinstance(config, (str, Path)):
             cfg_path = Path(config)
-            base_dir = cfg_path.parent
-            cfg = _load_json_file(cfg_path, "config")
+            base_dir, cfg = cfg_path.parent, _load_json_file(cfg_path, "config")
         elif isinstance(config, dict):
             cfg = dict(config)
             _check_sv(cfg, "config")
@@ -620,9 +730,8 @@ class LLMClient:
         _check_unknown_keys(cfg, _ALLOWED_CONFIG_KEYS, "config")
 
         merged_providers: dict[str, dict[str, Any]] = {}
-        pf_val = cfg.get("providers_file")
-        if pf_val:
-            pf_path = Path(str(pf_val))
+        if cfg.get("providers_file"):
+            pf_path = Path(str(cfg["providers_file"]))
             if not pf_path.is_absolute():
                 if base_dir is None:
                     raise ConfigError("Relative providers_file is not allowed with dict config")
@@ -654,7 +763,6 @@ class LLMClient:
         raw_roles = cfg.get("roles") or {}
         if not isinstance(raw_roles, dict) or not raw_roles:
             raise ConfigError("roles must be a non-empty dict")
-
         self.free_only, self.call_cap, self.max_paid_calls = free_only, call_cap, max_paid_calls
         self.max_wall_s, self._on_event, self.secrets_path = max_wall_s, on_event, secrets_path
 
@@ -675,9 +783,7 @@ class LLMClient:
                 if sname in seen_names:
                     raise ConfigError(f"Duplicate slot name {sname!r} in role {role_name!r}")
                 seen_names.add(sname)
-                model = str(raw_slot.get("model") or "").strip()
-                tier = raw_slot.get("tier")
-                pname = str(raw_slot.get("provider") or "").strip()
+                model, tier, pname = str(raw_slot.get("model") or "").strip(), raw_slot.get("tier"), str(raw_slot.get("provider") or "").strip()
                 if not model:
                     raise ConfigError(f"Missing model in {role_name}.{sname}")
                 if tier not in ("free", "paid"):
@@ -689,17 +795,16 @@ class LLMClient:
             self._roles[role_name] = role_entries
 
         self._providers, self._defaults = merged_providers, defaults
-        self._lock = threading.Lock()
-        self._rr_cursors: dict[str, int] = {}
+        self._lock, self._rr_cursors = threading.Lock(), {}
         self.calls = self.paid_calls = self.tokens = 0
         self.t0 = time.monotonic()
         self.last_result: CallResult | None = None
 
     def preflight(self, roles: Iterable[str] | None = None) -> None:
-        """Fail-fast check of timeout, secrets, and paid-slot guard for target roles only."""
+        """Fail-fast check of requests dependency, timeout, secrets, and paid-slot guard."""
+        _import_requests()
         target_roles = list(self._roles.keys()) if roles is None else list(roles)
-        target_providers: list[str] = []
-        seen_provs: set[str] = set()
+        target_providers, seen_provs = [], set()
         for rname in target_roles:
             if rname not in self._roles:
                 raise ConfigError(f"Unknown role {rname!r} in preflight")
@@ -709,13 +814,11 @@ class LLMClient:
                 if handle.provider not in seen_provs:
                     seen_provs.add(handle.provider)
                     target_providers.append(handle.provider)
-
         for pname in target_providers:
             pcfg = self._providers[pname]
             _resolve_timeout(pcfg, self._defaults)
-            snames = pcfg["secret_names"]
-            if not load_secrets(snames, path=self.secrets_path):
-                raise ConfigError(f"No secrets resolved for provider {pname!r} ({snames})")
+            if not load_secrets(pcfg["secret_names"], path=self.secrets_path):
+                raise ConfigError(f"No secrets resolved for provider {pname!r} ({pcfg['secret_names']})")
 
     def emit(self, event: str, **kw: Any) -> None:
         if self._on_event is not None:
@@ -732,8 +835,7 @@ class LLMClient:
             raise WallTimeout(f"Exceeded max_wall_s={self.max_wall_s}")
 
     def iter_slots(self, role: str) -> list[SlotHandle]:
-        entries = self._roles.get(role) or []
-        return [h for h, _ in entries if not (self.free_only and h.tier == "paid")]
+        return [h for h, _ in (self._roles.get(role) or []) if not (self.free_only and h.tier == "paid")]
 
     def _get_slot_cfg(self, handle: SlotHandle) -> dict[str, Any]:
         for h, scfg in self._roles.get(handle.role) or []:
@@ -742,21 +844,24 @@ class LLMClient:
         raise ConfigError(f"Unknown SlotHandle {handle.role}.{handle.name}")
 
     def _invoke_slot_prepared(
-        self, handle: SlotHandle, msgs: list[dict[str, Any]], runtime_params: dict[str, Any],
+        self, handle: SlotHandle, msgs: list[dict[str, Any]], runtime_params: dict[str, Any], labels: dict[str, str] | None = None,
     ) -> CallResult:
         slot_cfg = self._get_slot_cfg(handle)
         is_paid = handle.tier == "paid"
         if is_paid and self.max_paid_calls is None:
             raise ConfigError("max_paid_calls is required when paid slots are enabled (fail-closed)")
-
         pcfg = self._providers[handle.provider]
+        protocol, auth_mode = _resolve_protocol_auth(pcfg, f"providers.{handle.provider}")
         timeout_s = _resolve_timeout(pcfg, self._defaults)
         max_retries, retry_backoff_s, max_retry_wait_s = _resolve_retry_policy(pcfg, self._defaults)
         secrets = load_secrets(pcfg["secret_names"], path=self.secrets_path)
         if not secrets:
             raise ConfigError(f"No secrets resolved for provider {handle.provider!r} ({pcfg['secret_names']})")
         merged_params = {**(self._defaults.get("params") or {}), **(slot_cfg.get("params") or {}), **runtime_params}
-        data, base_headers = _build_payload(handle.model, msgs, merged_params, _validate_headers(pcfg.get("headers"), f"providers.{handle.provider}"))
+        fp = compute_fingerprint(handle.model, msgs, merged_params)
+        data, base_headers = _build_payload(
+            protocol, handle.model, msgs, merged_params, _validate_headers(pcfg.get("headers"), f"providers.{handle.provider}"), labels,
+        )
 
         with self._lock:
             self.check_wall()
@@ -770,55 +875,53 @@ class LLMClient:
             start_key_index = self._rr_cursors.get(handle.provider, 0)
             self._rr_cursors[handle.provider] = start_key_index + 1
 
-        self.emit("call_start", role=handle.role, slot=handle.name, provider=handle.provider, model=handle.model, tier=handle.tier)
+        self.emit("call_start", role=handle.role, slot=handle.name, provider=handle.provider, model=handle.model, tier=handle.tier, fingerprint=fp, labels=labels)
         t_call_start = time.monotonic()
         try:
             res = _execute_slot_http(
-                str(pcfg["base_url"]).strip(), data, base_headers, secrets, timeout_s, max_retries, retry_backoff_s,
-                max_retry_wait_s, self._deadline(), handle.role, handle.name, handle.provider, handle.model, handle.tier, start_key_index,
+                str(pcfg["base_url"]).strip(), protocol, auth_mode, data, base_headers, secrets, timeout_s, max_retries,
+                retry_backoff_s, max_retry_wait_s, self._deadline(), handle.role, handle.name, handle.provider,
+                handle.model, handle.tier, start_key_index, labels,
             )
+            res = _with_fingerprint(res, fp)
             tok = int((res.usage or {}).get("total_tokens") or 0)
             if tok:
                 with self._lock:
                     self.tokens += tok
-            self.emit("call_end", role=handle.role, slot=handle.name, tier=handle.tier, ok=True, tokens=tok, latency_s=round(res.latency_s, 3))
+            self.emit("call_end", role=handle.role, slot=handle.name, tier=handle.tier, ok=True, tokens=tok, latency_s=round(res.latency_s, 3), fingerprint=fp, interaction_id=res.interaction_id, labels=labels)
             return res
         except Exception as e:
-            self.emit("call_end", role=handle.role, slot=handle.name, tier=handle.tier, ok=False, latency_s=round(time.monotonic() - t_call_start, 3), error=scrub(str(e)))
+            self.emit("call_end", role=handle.role, slot=handle.name, tier=handle.tier, ok=False, latency_s=round(time.monotonic() - t_call_start, 3), error=scrub(str(e)), fingerprint=fp, labels=labels)
             raise
 
     def invoke_slot(
-        self, handle: SlotHandle, prompt: str | None = None, *,
-        system: str | None = None, messages: list[dict[str, Any]] | None = None, params: dict[str, Any] | None = None,
+        self, handle: SlotHandle, prompt: str | None = None, *, system: str | None = None,
+        messages: list[dict[str, Any]] | None = None, params: dict[str, Any] | None = None, labels: dict[str, str] | None = None,
     ) -> CallResult:
         """Invoke a single slot handle after enforcing wall/call/paid caps."""
         if not isinstance(handle, SlotHandle):
             raise TypeError("handle must be a SlotHandle")
-        return self._invoke_slot_prepared(handle, _build_messages(prompt, system, messages), _validate_params(params, "invoke_slot", runtime=True))
+        return self._invoke_slot_prepared(
+            handle, _build_messages(prompt, system, messages),
+            _validate_params(params, "invoke_slot", runtime=True), _validate_labels(labels),
+        )
 
     def invoke_result(
-        self, role: str, prompt: str | None = None, *,
-        system: str | None = None, messages: list[dict[str, Any]] | None = None, params: dict[str, Any] | None = None,
+        self, role: str, prompt: str | None = None, *, system: str | None = None,
+        messages: list[dict[str, Any]] | None = None, params: dict[str, Any] | None = None, labels: dict[str, str] | None = None,
     ) -> CallResult:
         """Invoke slots for role in order and return full CallResult."""
-        runtime_params = _validate_params(params, "invoke_result", runtime=True)
+        runtime_params, clean_labels = _validate_params(params, "invoke_result", runtime=True), _validate_labels(labels)
         msgs = _build_messages(prompt, system, messages)
         slots = self.iter_slots(role)
         if not slots:
             raise ProviderDown(f"No available slots for role={role}")
-
         all_attempts: list[AttemptRecord] = []
         last_err: ProviderDown | None = None
         for handle in slots:
             try:
-                res = self._invoke_slot_prepared(handle, msgs, runtime_params)
-                if all_attempts:
-                    return CallResult(
-                        text=res.text, role=res.role, slot=res.slot, provider=res.provider, model=res.model,
-                        tier=res.tier, finish_reason=res.finish_reason, usage=res.usage, latency_s=res.latency_s,
-                        key_index=res.key_index, attempts=tuple(all_attempts) + res.attempts,
-                    )
-                return res
+                res = self._invoke_slot_prepared(handle, msgs, runtime_params, clean_labels)
+                return _with_fingerprint(res, res.fingerprint or "", tuple(all_attempts) + res.attempts) if all_attempts else res
             except ProviderDown as e:
                 all_attempts.extend(e.attempts)
                 last_err = e
@@ -826,15 +929,14 @@ class LLMClient:
             except LLMClientError as e:
                 all_attempts.extend(e.attempts)
                 raise type(e)(str(e), attempts=tuple(all_attempts), status_code=e.status_code) from e
-
         assert last_err is not None
         raise type(last_err)(str(last_err), attempts=tuple(all_attempts), status_code=last_err.status_code) from last_err
 
     def invoke(
-        self, role: str, prompt: str | None = None, *,
-        system: str | None = None, messages: list[dict[str, Any]] | None = None, params: dict[str, Any] | None = None,
+        self, role: str, prompt: str | None = None, *, system: str | None = None,
+        messages: list[dict[str, Any]] | None = None, params: dict[str, Any] | None = None, labels: dict[str, str] | None = None,
     ) -> str:
         """Invoke slots for role, store self.last_result, and return result.text."""
-        res = self.invoke_result(role, prompt, system=system, messages=messages, params=params)
+        res = self.invoke_result(role, prompt, system=system, messages=messages, params=params, labels=labels)
         self.last_result = res
         return res.text

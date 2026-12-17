@@ -1105,6 +1105,181 @@ class TestV121ChunkedLoopback(unittest.TestCase):
             thread.join(timeout=2.0)
             self.assertFalse(thread.is_alive())
 
+    def test_chunked_encoding_error_during_iter_content_triggers_fallback(self) -> None:
+        class _ChunkedEncodingErrorResponse:
+            status_code = 200
+            reason = "OK"
+            headers: dict = {}
+            raw = None
+
+            def __init__(self) -> None:
+                self.closed = False
+
+            def iter_content(self, chunk_size: int = 4096):
+                yield b'{"choices": [{"message": {"content": "partial"'
+                raise requests.exceptions.ChunkedEncodingError("chunked encoding error mid-stream")
+
+            def close(self) -> None:
+                self.closed = True
+
+        failing_resp = _ChunkedEncodingErrorResponse()
+        fallback_resp = _fake_http_response(
+            {"choices": [{"message": {"content": "fallback-after-chunked-error"}}]}
+        )
+        opener = mock.MagicMock()
+        opener.open.side_effect = [failing_resp, fallback_resp]
+
+        cfg = _base_cfg()
+        cfg["providers"]["p-gw"]["max_retries"] = 0
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            _patch_post(opener),
+        ):
+            client = LLMClient(cfg, max_paid_calls=1)
+            res = client.invoke_result("translate", "hi")
+
+        self.assertEqual(res.text, "fallback-after-chunked-error")
+        self.assertEqual(res.slot, "dir-free")
+        self.assertEqual(len(res.attempts), 2)
+        self.assertEqual(res.attempts[0].error_type, "ProviderDown")
+        self.assertTrue(res.attempts[1].ok)
+        self.assertTrue(failing_resp.closed)
+
+    def test_chunked_encoding_error_respects_max_retries_then_fallback(self) -> None:
+        class _ChunkedEncodingErrorResponse:
+            status_code = 200
+            reason = "OK"
+            headers: dict = {}
+            raw = None
+
+            def __init__(self) -> None:
+                self.closed = False
+
+            def iter_content(self, chunk_size: int = 4096):
+                yield b'{"choices": [{"message": {"content": "partial"'
+                raise requests.exceptions.ChunkedEncodingError("chunked encoding error mid-stream")
+
+            def close(self) -> None:
+                self.closed = True
+
+        first_resp = _ChunkedEncodingErrorResponse()
+        retry_resp = _ChunkedEncodingErrorResponse()
+        fallback_resp = _fake_http_response(
+            {"choices": [{"message": {"content": "fallback-after-chunked-retries"}}]}
+        )
+        opener = mock.MagicMock()
+        opener.open.side_effect = [first_resp, retry_resp, fallback_resp]
+
+        cfg = _base_cfg()
+        cfg["providers"]["p-gw"]["max_retries"] = 1
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            _patch_post(opener),
+            mock.patch("llm_client.time.sleep") as sleep_mock,
+        ):
+            client = LLMClient(cfg, max_paid_calls=1)
+            res = client.invoke_result("translate", "hi")
+
+        self.assertEqual(res.text, "fallback-after-chunked-retries")
+        self.assertEqual(res.slot, "dir-free")
+        self.assertEqual(opener.open.call_count, 3)
+        self.assertEqual(len(res.attempts), 3)
+        self.assertEqual(res.attempts[0].error_type, "ProviderDown")
+        self.assertEqual(res.attempts[1].error_type, "ProviderDown")
+        self.assertTrue(res.attempts[2].ok)
+        self.assertTrue(first_resp.closed)
+        self.assertTrue(retry_resp.closed)
+        sleep_mock.assert_called_once_with(2)
+
+    def test_connection_error_during_iter_content_triggers_fallback(self) -> None:
+        class _ConnectionErrorResponse:
+            status_code = 200
+            reason = "OK"
+            headers: dict = {}
+            raw = None
+
+            def __init__(self) -> None:
+                self.closed = False
+
+            def iter_content(self, chunk_size: int = 4096):
+                yield b'{"choices": [{"message": {"content": "partial"'
+                raise ConnectionError("connection dropped mid-stream")
+
+            def close(self) -> None:
+                self.closed = True
+
+        failing_resp = _ConnectionErrorResponse()
+        fallback_resp = _fake_http_response(
+            {"choices": [{"message": {"content": "fallback-after-connection-error"}}]}
+        )
+        opener = mock.MagicMock()
+        opener.open.side_effect = [failing_resp, fallback_resp]
+
+        cfg = _base_cfg()
+        cfg["providers"]["p-gw"]["max_retries"] = 0
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            _patch_post(opener),
+        ):
+            client = LLMClient(cfg, max_paid_calls=1)
+            res = client.invoke_result("translate", "hi")
+
+        self.assertEqual(res.text, "fallback-after-connection-error")
+        self.assertEqual(res.slot, "dir-free")
+        self.assertEqual(len(res.attempts), 2)
+        self.assertEqual(res.attempts[0].error_type, "ProviderDown")
+        self.assertIn("Net/timeout:", res.attempts[0].reason or "")
+        self.assertTrue(res.attempts[1].ok)
+        self.assertTrue(failing_resp.closed)
+
+    def test_connection_error_respects_max_retries_then_fallback(self) -> None:
+        class _ConnectionErrorResponse:
+            status_code = 200
+            reason = "OK"
+            headers: dict = {}
+            raw = None
+
+            def __init__(self) -> None:
+                self.closed = False
+
+            def iter_content(self, chunk_size: int = 4096):
+                yield b'{"choices": [{"message": {"content": "partial"'
+                raise ConnectionError("connection dropped mid-stream")
+
+            def close(self) -> None:
+                self.closed = True
+
+        first_resp = _ConnectionErrorResponse()
+        retry_resp = _ConnectionErrorResponse()
+        fallback_resp = _fake_http_response(
+            {"choices": [{"message": {"content": "fallback-after-connection-retries"}}]}
+        )
+        opener = mock.MagicMock()
+        opener.open.side_effect = [first_resp, retry_resp, fallback_resp]
+
+        cfg = _base_cfg()
+        cfg["providers"]["p-gw"]["max_retries"] = 1
+        with (
+            mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
+            _patch_post(opener),
+            mock.patch("llm_client.time.sleep") as sleep_mock,
+        ):
+            client = LLMClient(cfg, max_paid_calls=1)
+            res = client.invoke_result("translate", "hi")
+
+        self.assertEqual(res.text, "fallback-after-connection-retries")
+        self.assertEqual(res.slot, "dir-free")
+        self.assertEqual(opener.open.call_count, 3)
+        self.assertEqual(len(res.attempts), 3)
+        self.assertEqual(res.attempts[0].error_type, "ProviderDown")
+        self.assertEqual(res.attempts[1].error_type, "ProviderDown")
+        self.assertIn("Net/timeout:", res.attempts[0].reason or "")
+        self.assertIn("Net/timeout:", res.attempts[1].reason or "")
+        self.assertTrue(res.attempts[2].ok)
+        self.assertTrue(first_resp.closed)
+        self.assertTrue(retry_resp.closed)
+        sleep_mock.assert_called_once_with(2)
+
     def test_mid_read_connection_reset_retry_fallback_and_wall_timeout(self) -> None:
         class _ResetResp:
             status_code = 200

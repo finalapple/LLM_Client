@@ -234,8 +234,8 @@ def _parse_interactions_response(raw: dict[str, Any]) -> tuple[str, str | None, 
     interaction_id = raw.get("id") if isinstance(raw.get("id"), str) else None
     status = raw.get("status") if isinstance(raw.get("status"), str) else None
     if status == "failed":
-        err = raw.get("error") or {}
-        err_msg = scrub(json.dumps(err, ensure_ascii=False)) if isinstance(err, dict) else scrub(str(err))
+        err = raw.get("error") or raw.get("errors") or {}
+        err_msg = scrub(json.dumps(err, ensure_ascii=False) if isinstance(err, (dict, list)) else str(err))
         if any(k in err_msg.lower() for k in ("safety", "recitation", "language", "content_filter", "blocked")):
             raise ContentFilteredError(f"Interaction filtered/failed: {err_msg}", status_code=200)
         raise ProviderDown(f"Interaction failed: {err_msg}", status_code=200)
@@ -456,11 +456,11 @@ def _build_google_interactions_body(
     for k, v in merged_params.items():
         if v is None or k in ("temperature", "top_p", "top_k"):
             continue
-        if k == "thinking_level" or (k == "reasoning_effort" and "thinking_level" not in merged_params):
+        if k == "thinking_level" or (k == "reasoning_effort" and merged_params.get("thinking_level") is None):
             gen_cfg["thinking_level"] = v
-        elif k in ("max_output_tokens", "max_tokens") and (k == "max_output_tokens" or "max_output_tokens" not in merged_params):
+        elif k in ("max_output_tokens", "max_tokens") and (k == "max_output_tokens" or merged_params.get("max_output_tokens") is None):
             gen_cfg["max_output_tokens"] = v
-        elif k in ("stop_sequences", "stop") and (k == "stop_sequences" or "stop_sequences" not in merged_params):
+        elif k in ("stop_sequences", "stop") and (k == "stop_sequences" or merged_params.get("stop_sequences") is None):
             gen_cfg["stop_sequences"] = [v] if isinstance(v, str) else list(v)
         elif k in ("seed", "thinking_summaries"):
             gen_cfg[k] = v

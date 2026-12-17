@@ -1503,6 +1503,37 @@ class TestV21RequestsAndInteractions(unittest.TestCase):
                     "google_interactions",
                     json.dumps({"status": "failed", "error": {"code": "SAFETY_BLOCK", "message": "blocked"}}).encode("utf-8"),
                 )
+            with self.assertRaises(ProviderDown):
+                llm_client._parse_response(
+                    "google_interactions",
+                    json.dumps({"status": "failed", "errors": [{"code": "INTERNAL", "message": "boom"}]}).encode("utf-8"),
+                )
+
+            seen_bodies: list[dict] = []
+            opener2 = mock.MagicMock()
+            opener2.open.side_effect = lambda req, timeout=None: (
+                seen_bodies.append(json.loads(req.data.decode("utf-8"))),
+                _fake_http_response({"id": "i2", "status": "completed", "output_text": "ok"}),
+            )[1]
+            with _patch_post(opener2):
+                call(
+                    "hi",
+                    model="gemini-3.8-flash",
+                    provider_cfg=pcfg,
+                    timeout_s=10,
+                    params={
+                        "reasoning_effort": "low",
+                        "thinking_level": None,
+                        "max_tokens": 256,
+                        "max_output_tokens": None,
+                        "stop": "END",
+                        "stop_sequences": None,
+                    },
+                )
+            self.assertEqual(
+                seen_bodies[0]["generation_config"],
+                {"thinking_level": "low", "max_output_tokens": 256, "stop_sequences": ["END"]},
+            )
 
 
 if __name__ == "__main__":

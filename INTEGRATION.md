@@ -84,19 +84,19 @@ compute_fingerprint(model: str, messages: list[dict[str, Any]], params: dict[str
 
 ## 6. Consumer-Profile Matrix
 
-| Consumer Profile | Typical Caller | Config Shape | Expected v2.0.0 Behavior |
+| Consumer Profile | Typical Caller | Config Shape | Expected v2.1.0 Behavior |
 | --- | --- | --- | --- |
 | **Multi-Key Free Pool** | `nex-next` (`max_retries=0`) | Multi `secret_names`, `tier="free"`, `max_retries=0` | `401/402/429` rotates keys at 0s wait; exhausted keys -> `ProviderDown` slot fallback; zero retry sleep |
 | **Single-Key Paid** | QDII `news_leg` | Single `secret_names`, `tier="paid"`, `max_paid_calls=2`, `max_retries>=1` | `429` honors `Retry-After` (int/HTTP-date) capped by `max_retry_wait_s` & `max_wall_s`; 1 logical `paid_calls`, all real HTTP attempts in `attempts` |
 | **Mixed Shared Config** | QDII / multi-app | Shared `models.json` with multiple roles & providers | `__init__` ignores unused roles' keys; `preflight(["news_leg"])` validates only `news_leg` providers; missing `max_paid_calls` blocked in both `preflight()` and `invoke_slot()` |
-| **Long Generation** | Reasoning / long-form | `timeout_s=300.5` (`float > 180`), `reasoning_effort` in `params`, no `max_tokens` | Accepted without `180` cap; `reasoning_effort` passed verbatim; `max_tokens` omitted from payload; `read1()` + `max_wall_s` still enforced |
+| **Long Generation** | Reasoning / long-form | `timeout_s=300.5` (`float > 180`), `reasoning_effort` in `params`, no `max_tokens` | Accepted without `180` cap; `reasoning_effort` passed verbatim; `max_tokens` omitted from payload; `iter_content()` + `max_wall_s` still enforced |
 
 ## 7. Error Matrix & Events
 All exceptions inherit `LLMClientError` and carry `.attempts: tuple[AttemptRecord, ...]` and `.status_code: int | None`.
 - **`BadRequestError` (`400`, `422`)**: abort immediately; no key rotation, no slot fallback.
 - **Auth failure (`401`, `402`)**: rotate immediately to next bearer key (`0s` wait; never retry same key); if all keys fail -> `ProviderDown` -> slot fallback.
 - **Rate limit (`429`)**: in multi-key pools (`n_sec >= 2`), non-last keys rotate immediately at `0s` wait without consuming `max_retries`; on the last/single key, if retries remain (`attempt < max_retries`), sleep `min(retry_after_s if retry_after_s is not None else retry_backoff_s, max_retry_wait_s)` (honoring RFC 9110 integer seconds & HTTP-date; `WallTimeout` if `deadline - now <= wait_s`), then retry.
-- **Transient (`408`, `500..599`, `OSError` incl. `ConnectionResetError`/`TimeoutError`/`URLError`, `http.client.HTTPException`)**: if retries remain, sleep `min(retry_backoff_s, max_retry_wait_s)` (respecting `deadline` -> `WallTimeout`), then retry; otherwise `ProviderDown` -> slot fallback.
+- **Transient (`408`, `500..599`, `requests.RequestException`, `OSError` incl. `ConnectionResetError`/`TimeoutError`, `http.client.HTTPException`)**: if retries remain, sleep `min(retry_backoff_s, max_retry_wait_s)` (respecting `deadline` -> `WallTimeout`), then retry; otherwise `ProviderDown` -> slot fallback.
 - **Unlisted `4xx` / `ContentFilteredError` / `EmptyResponseError` / `>16 MiB` body**: immediate `ProviderDown` -> slot fallback.
 - **Events**: `on_event(event_name, **kw)` emits `call_start`, `call_end`, `slot_fallback` (exception-isolated; `slot_wait` removed).
 - **Offline test suite**: `python3 -W default -m unittest discover -s tests -v`.

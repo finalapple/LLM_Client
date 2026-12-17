@@ -9,10 +9,10 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest import mock
+
+import requests
 
 import llm_client
 from llm_client import (
@@ -30,34 +30,56 @@ from llm_client import (
     WallTimeout,
     __version__,
     call,
+    compute_fingerprint,
     load_secrets,
     scrub,
 )
 
 
+class _FakeReq:
+    def __init__(self, url: str, data: bytes | None, headers: dict[str, str] | None) -> None:
+        self.full_url = url
+        self.data = data or b""
+        self.headers = dict(headers or {})
+
+    def get_header(self, name: str, default: str | None = None) -> str | None:
+        for k, v in self.headers.items():
+            if k.lower() == name.lower():
+                return v
+        return default
+
+    def header_items(self) -> list[tuple[str, str]]:
+        return list(self.headers.items())
+
+
+def _patch_post(opener: mock.MagicMock):
+    def _post(_self, url, data=None, headers=None, timeout=None, allow_redirects=False, stream=True):
+        return opener.open(_FakeReq(url, data, headers), timeout=timeout)
+
+    return mock.patch("requests.Session.post", autospec=True, side_effect=_post)
+
+
 def _fake_http_response(payload: dict) -> mock.MagicMock:
     raw = json.dumps(payload).encode("utf-8")
-    buf = io.BytesIO(raw)
     resp = mock.MagicMock()
-    resp.read.side_effect = buf.read
-
-    def _enter():
-        buf.seek(0)
-        return resp
-
-    resp.__enter__.side_effect = _enter
-    resp.__exit__.return_value = False
+    resp.status_code = 200
+    resp.reason = "OK"
+    resp.headers = {}
+    resp.raw = None
+    resp.iter_content.side_effect = lambda chunk_size=4096: iter([raw])
     return resp
 
 
-def _make_http_error(code: int, body: str = "", reason: str = "Err") -> urllib.error.HTTPError:
-    return urllib.error.HTTPError(
-        "https://example.invalid/v1/chat/completions",
-        code,
-        reason,
-        hdrs={},  # type: ignore[arg-type]
-        fp=io.BytesIO(body.encode("utf-8")),
-    )
+def _make_http_error(
+    code: int, body: str = "", reason: str = "Err", headers: dict[str, str] | None = None
+) -> mock.MagicMock:
+    resp = mock.MagicMock()
+    resp.status_code = code
+    resp.reason = reason
+    resp.headers = headers or {}
+    resp.raw = None
+    resp.content = body.encode("utf-8")
+    return resp
 
 
 def _base_cfg() -> dict:
@@ -160,11 +182,13 @@ class TestExplicitSecrets(unittest.TestCase):
 
 class TestConfigValidationAndOverrides(unittest.TestCase):
     def test_version_and_no_legacy_symbols(self) -> None:
-        self.assertEqual(__version__, "2.0.0")
+        self.assertEqual(__version__, "2.1.0")
         self.assertFalse(hasattr(llm_client, "PoolStop"))
         self.assertFalse(hasattr(llm_client, "BudgetExhausted"))
+        self.assertFalse(hasattr(llm_client, "_OPENER"))
+        self.assertFalse(hasattr(llm_client, "_NoRedirect"))
         src = Path(llm_client.__file__).read_text(encoding="utf-8")
-        for forbidden in ("surrogate", "dynamic_credentials", "NEX_SECRETS_FILE", "NEX_CALL_TIMEOUT_S", "fcntl", "slot_wait"):
+        for forbidden in ("surrogate", "dynamic_credentials", "NEX_SECRETS_FILE", "NEX_CALL_TIMEOUT_S", "fcntl", "slot_wait", "urllib.request", "urllib.error"):
             self.assertNotIn(forbidden, src)
 
     def test_config_errors(self) -> None:
@@ -244,10 +268,10 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
     def test_400_422_abort_without_fallback(self) -> None:
         for code in (400, 422):
             opener = mock.MagicMock()
-            opener.open.side_effect = _make_http_error(code, body="Authorization: Bearer secret_abc_123456")
+            opener.open.return_value = _make_http_error(code, body="Authorization: Bearer secret_abc_123456")
             with (
                 mock.patch.dict(os.environ, {"GW_KEY": "g0", "DIR_KEY_1": "d1"}, clear=True),
-                mock.patch.object(llm_client, "_OPENER", opener),
+                _patch_post(opener),
             ):
                 client = LLMClient(_base_cfg(), max_paid_calls=1)
                 with self.assertRaises(BadRequestError) as ctx:
@@ -265,13 +289,13 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
             seen_auth.append(req.headers.get("Authorization", ""))
             idx = len(seen_auth) - 1
             if idx == 0:
-                raise _make_http_error(403, "region blocked")  # p-gw -> direct fallback, no retry
+                return _make_http_error(403, "region blocked")  # p-gw -> direct fallback, no retry
             if idx == 1:
-                raise _make_http_error(401, "bad key 1")       # p-dir key 0 -> rotate
+                return _make_http_error(401, "bad key 1")       # p-dir key 0 -> rotate
             if idx == 2:
-                raise _make_http_error(429, "rate limit")      # p-dir key 1 -> rotate -> all fail -> fallback
+                return _make_http_error(429, "rate limit")      # p-dir key 1 -> rotate -> all fail -> fallback
             if idx == 3:
-                raise _make_http_error(402, "quota")           # p-dir paid key 0 -> rotate
+                return _make_http_error(402, "quota")           # p-dir paid key 0 -> rotate
             return _fake_http_response(
                 {
                     "choices": [{"message": {"content": "partial"}, "finish_reason": "length"}],
@@ -284,7 +308,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         env = {"GW_KEY": "gw0", "DIR_KEY_1": "d1", "DIR_KEY_2": "d2"}
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
             mock.patch("llm_client.time.sleep") as sleep_mock,
         ):
             cfg = _base_cfg()
@@ -307,11 +331,12 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
 
     def test_404_and_non_json_fallback(self) -> None:
         events: list[tuple[str, dict]] = []
-        non_json_buf = io.BytesIO(b"<html>bad gateway</html>")
         non_json_resp = mock.MagicMock()
-        non_json_resp.read.side_effect = non_json_buf.read
-        non_json_resp.__enter__.return_value = non_json_resp
-        non_json_resp.__exit__.return_value = False
+        non_json_resp.status_code = 200
+        non_json_resp.reason = "OK"
+        non_json_resp.headers = {}
+        non_json_resp.raw = None
+        non_json_resp.iter_content.side_effect = lambda chunk_size=4096: iter([b"<html>bad gateway</html>"])
 
         opener = mock.MagicMock()
         opener.open.side_effect = [
@@ -322,7 +347,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         env = {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
             mock.patch("llm_client.time.sleep") as sleep_mock,
         ):
             client = LLMClient(_base_cfg(), max_paid_calls=1, on_event=lambda ev, **kw: events.append((ev, kw)))
@@ -346,7 +371,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         env = {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}
         with (
             mock.patch.dict(os.environ, env, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(_base_cfg(), max_paid_calls=1)
             text = client.invoke("translate", "hi")
@@ -365,7 +390,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         )
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener2),
+            _patch_post(opener2),
         ):
             with self.assertRaises(ContentFilteredError):
                 call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-gw"], timeout_s=30)
@@ -376,7 +401,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         opener.open.side_effect = [_make_http_error(502, "bad gw"), _fake_http_response({"choices": [{"message": {"content": "ok"}}]})]
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
             mock.patch("llm_client.time.sleep") as sleep_mock,
         ):
             client = LLMClient(_base_cfg(), max_paid_calls=1)
@@ -389,7 +414,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         opener_to.open.side_effect = _make_http_error(503, "busy")
         with (
             mock.patch.dict(os.environ, {"DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener_to),
+            _patch_post(opener_to),
             mock.patch("llm_client.time.sleep") as sleep_mock2,
         ):
             cfg = _base_cfg()
@@ -410,7 +435,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         opener.open.side_effect = fake_open
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(_base_cfg(), max_paid_calls=1)
             handle = client.iter_slots("translate")[0]
@@ -442,7 +467,7 @@ class TestErrorMatrixAndCallResult(unittest.TestCase):
         cfg["roles"]["translate"] = [cfg["roles"]["translate"][2]]  # paid slot only
         with (
             mock.patch.dict(os.environ, {"DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(cfg, max_paid_calls=3, call_cap=5)
 
@@ -485,7 +510,7 @@ class TestV11FreezeContracts(unittest.TestCase):
         }
         with (
             mock.patch.dict(os.environ, {"K0": "sec0", "K1": "sec1", "K2": "sec2"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(cfg)
             r0 = client.invoke_result("r", "hi")
@@ -503,7 +528,7 @@ class TestV11FreezeContracts(unittest.TestCase):
         ]
         with (
             mock.patch.dict(os.environ, {"K0": "sec0", "K1": "sec1", "K2": "sec2"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener2),
+            _patch_post(opener2),
         ):
             c2 = LLMClient(cfg)
             c2._rr_cursors["p-rr"] = 2  # start at K2, 429 wraps to K0
@@ -520,7 +545,7 @@ class TestV11FreezeContracts(unittest.TestCase):
             ]
             with (
                 mock.patch.dict(os.environ, {"DIR_KEY_1": "d1"}, clear=True),
-                mock.patch.object(llm_client, "_OPENER", opener),
+                _patch_post(opener),
                 mock.patch("llm_client.time.sleep") as sleep_mock,
             ):
                 res = call("hi", model="m", provider_cfg=_base_cfg()["providers"]["p-dir"], timeout_s=30)
@@ -536,7 +561,7 @@ class TestV11FreezeContracts(unittest.TestCase):
             ]
             with (
                 mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-                mock.patch.object(llm_client, "_OPENER", opener_4xx),
+                _patch_post(opener_4xx),
                 mock.patch("llm_client.time.sleep") as sleep_mock,
             ):
                 client = LLMClient(_base_cfg(), max_paid_calls=1)
@@ -553,7 +578,7 @@ class TestV11FreezeContracts(unittest.TestCase):
         ]
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener_empty),
+            _patch_post(opener_empty),
         ):
             client = LLMClient(_base_cfg(), max_paid_calls=1)
             res = client.invoke_result("translate", "hi")
@@ -582,7 +607,7 @@ class TestV11FreezeContracts(unittest.TestCase):
         }
         with (
             mock.patch.dict(os.environ, {"K1": "sec1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(cfg)
             res = client.invoke_result("summarize", "hi")
@@ -629,7 +654,7 @@ class TestV11FreezeContracts(unittest.TestCase):
         }
         with (
             mock.patch.dict(os.environ, {"K1": "real-sec"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(cfg)
             client.invoke("r", "hi")
@@ -659,7 +684,7 @@ class TestV11FreezeContracts(unittest.TestCase):
         ]
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(_base_cfg(), max_paid_calls=1)
             r1 = client.invoke_result("translate", "hi")
@@ -676,7 +701,7 @@ class TestV11FreezeContracts(unittest.TestCase):
         opener.open.return_value = _fake_http_response({"choices": [{"message": {"content": "ok"}}]})
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(_base_cfg(), max_paid_calls=1, on_event=boom_event)
             res = client.invoke_result("translate", "hi")
@@ -704,24 +729,23 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
             return clock[0]
 
         class SlowHeartbeatResp:
+            status_code = 200
+            reason = "OK"
+            headers: dict = {}
+            raw = None
+
             def __init__(self) -> None:
                 self.closed = False
                 self.reads = 0
 
-            def read(self, n: int = -1) -> bytes:
-                self.reads += 1
-                clock[0] += 0.6
-                return b" "
+            def iter_content(self, chunk_size: int = 4096):
+                while True:
+                    self.reads += 1
+                    clock[0] += 0.6
+                    yield b" "
 
             def close(self) -> None:
                 self.closed = True
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.close()
-                return False
 
         slow1 = SlowHeartbeatResp()
         slow2 = SlowHeartbeatResp()
@@ -733,7 +757,7 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
         cfg["providers"]["p-gw"]["timeout_s"] = 1
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
             mock.patch("llm_client.time.monotonic", side_effect=fake_monotonic),
             mock.patch("llm_client.time.sleep"),
         ):
@@ -755,22 +779,21 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
             return clock[0]
 
         class SlowHeartbeatResp:
+            status_code = 200
+            reason = "OK"
+            headers: dict = {}
+            raw = None
+
             def __init__(self) -> None:
                 self.closed = False
 
-            def read(self, n: int = -1) -> bytes:
-                clock[0] += 0.8
-                return b" "
+            def iter_content(self, chunk_size: int = 4096):
+                while True:
+                    clock[0] += 0.8
+                    yield b" "
 
             def close(self) -> None:
                 self.closed = True
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.close()
-                return False
 
         slow = SlowHeartbeatResp()
         opener = mock.MagicMock()
@@ -781,7 +804,7 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
         cfg["providers"]["p-gw"]["max_retries"] = 0
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
             mock.patch("llm_client.time.monotonic", side_effect=fake_monotonic),
         ):
             client = LLMClient(cfg, max_paid_calls=1, max_wall_s=1.0)
@@ -798,26 +821,19 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
         closed = [False]
 
         class LargeErrorFP:
-            def read(self, n: int = -1) -> bytes:
+            def read(self, n: int = -1, decode_content: bool = True) -> bytes:
                 read_sizes.append(n)
                 return (b"X" * 4096)[:n] if n > 0 else b"X" * 4096
 
-            def close(self) -> None:
-                closed[0] = True
-
-        err = urllib.error.HTTPError(
-            "https://example.invalid/v1/chat/completions",
-            403,
-            "Forbidden",
-            hdrs={},  # type: ignore[arg-type]
-            fp=LargeErrorFP(),  # type: ignore[arg-type]
-        )
+        err = _make_http_error(403, reason="Forbidden")
+        err.raw = LargeErrorFP()
+        err.close.side_effect = lambda: closed.__setitem__(0, True)
         opener = mock.MagicMock()
         opener.open.side_effect = [err, _fake_http_response({"choices": [{"message": {"content": "ok"}}]})]
 
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(_base_cfg(), max_paid_calls=1)
             res = client.invoke_result("translate", "hi")
@@ -828,21 +844,20 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
 
     def test_response_exceeding_max_bytes_closes_and_falls_back(self) -> None:
         class HugeResp:
+            status_code = 200
+            reason = "OK"
+            headers: dict = {}
+            raw = None
+
             def __init__(self) -> None:
                 self.closed = False
 
-            def read(self, n: int = -1) -> bytes:
-                return b"A" * 4096
+            def iter_content(self, chunk_size: int = 4096):
+                while True:
+                    yield b"A" * 4096
 
             def close(self) -> None:
                 self.closed = True
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                self.close()
-                return False
 
         huge = HugeResp()
         opener = mock.MagicMock()
@@ -850,7 +865,7 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
 
         with (
             mock.patch.dict(os.environ, {"GW_KEY": "gw0", "DIR_KEY_1": "d1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
             mock.patch.object(llm_client, "_MAX_RESPONSE_BYTES", 8192),
         ):
             # Re-bind default max_bytes via wrapper since Python evaluates default args at def time
@@ -870,28 +885,32 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
 
     def test_parse_chat_response_atomic_cases(self) -> None:
         with self.assertRaises(ProviderDown):
-            llm_client._parse_chat_response(b"{not-json")
+            llm_client._parse_response("openai_chat", b"{not-json")
         with self.assertRaises(EmptyResponseError):
-            llm_client._parse_chat_response(json.dumps({"choices": []}).encode("utf-8"))
+            llm_client._parse_response("openai_chat", json.dumps({"choices": []}).encode("utf-8"))
         with self.assertRaises(ContentFilteredError):
-            llm_client._parse_chat_response(
-                json.dumps({"choices": [{"finish_reason": "content_filter", "message": {"content": "x"}}]}).encode("utf-8")
+            llm_client._parse_response(
+                "openai_chat",
+                json.dumps({"choices": [{"finish_reason": "content_filter", "message": {"content": "x"}}]}).encode("utf-8"),
             )
         with self.assertRaises(ContentFilteredError):
-            llm_client._parse_chat_response(
-                json.dumps({"choices": [{"message": {"refusal": "nope", "content": ""}}]}).encode("utf-8")
+            llm_client._parse_response(
+                "openai_chat",
+                json.dumps({"choices": [{"message": {"refusal": "nope", "content": ""}}]}).encode("utf-8"),
             )
         with self.assertRaises(EmptyResponseError):
-            llm_client._parse_chat_response(
-                json.dumps({"choices": [{"message": {"content": "   "}}]}).encode("utf-8")
+            llm_client._parse_response(
+                "openai_chat",
+                json.dumps({"choices": [{"message": {"content": "   "}}]}).encode("utf-8"),
             )
-        text, finish, usage = llm_client._parse_chat_response(
+        text, finish, usage, _, _ = llm_client._parse_response(
+            "openai_chat",
             json.dumps(
                 {
                     "choices": [{"finish_reason": "stop", "message": {"content": "hello"}}],
                     "usage": {"input_tokens": 3, "output_tokens": 4},
                 }
-            ).encode("utf-8")
+            ).encode("utf-8"),
         )
         self.assertEqual(text, "hello")
         self.assertEqual(finish, "stop")
@@ -899,23 +918,12 @@ class TestV12DeadlineAndAtomic(unittest.TestCase):
 
 
 class TestV121ChunkedLoopback(unittest.TestCase):
-    @staticmethod
-    def _loopback_opener():
-        # Do not inherit ambient HTTP(S)_PROXY settings cached in llm_client._OPENER.
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), llm_client._NoRedirect()
-        )
-
     def _start_server(self, stop_event: threading.Event):
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
             def log_message(self, format: str, *args) -> None:
                 return
-
-            def _send_connection_close(self) -> None:
-                self.send_header("Connection", "close")
-                self.close_connection = True
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
@@ -926,7 +934,6 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
-                    self._send_connection_close()
                     self.end_headers()
                     self.wfile.write(body)
                     self.wfile.flush()
@@ -935,7 +942,6 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Transfer-Encoding", "chunked")
-                    self._send_connection_close()
                     self.end_headers()
                     chunk = b": OPENROUTER PROCESSING\r\n"
                     frame = f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n"
@@ -952,17 +958,16 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Transfer-Encoding", "chunked")
-                    self._send_connection_close()
                     self.end_headers()
                     try:
                         self.wfile.write(b"64\r\n0123456789")
                         self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
+                    self.close_connection = True
                     return
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
-                self._send_connection_close()
                 self.end_headers()
 
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -999,10 +1004,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     ]
                 },
             }
-            with (
-                mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True),
-                mock.patch.object(llm_client, "_OPENER", self._loopback_opener()),
-            ):
+            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
                 client = LLMClient(cfg)
                 t0 = time.monotonic()
                 res = client.invoke_result("r", "hi")
@@ -1010,7 +1012,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
             self.assertEqual(res.text, "loopback-ok")
             self.assertEqual(res.slot, "s2")
             self.assertEqual(res.attempts[0].error_type, "ProviderDown")
-            self.assertLess(elapsed, 3.0)  # < 3x p1 timeout_s=1s: bounded VM headroom
+            self.assertLess(elapsed, 1.8)
         finally:
             stop_event.set()
             srv.shutdown()
@@ -1045,10 +1047,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     ]
                 },
             }
-            with (
-                mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True),
-                mock.patch.object(llm_client, "_OPENER", self._loopback_opener()),
-            ):
+            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
                 client = LLMClient(cfg, max_wall_s=0.3)
                 t0 = time.monotonic()
                 with self.assertRaises(WallTimeout) as cm:
@@ -1056,7 +1055,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                 elapsed = time.monotonic() - t0
             self.assertEqual(len(cm.exception.attempts), 1)
             self.assertEqual(cm.exception.attempts[0].error_type, "WallTimeout")
-            self.assertLess(elapsed, 1.5)  # < 5x max_wall_s=0.3s: bounded VM headroom
+            self.assertLess(elapsed, 0.8)
         finally:
             stop_event.set()
             srv.shutdown()
@@ -1092,10 +1091,7 @@ class TestV121ChunkedLoopback(unittest.TestCase):
                     ]
                 },
             }
-            with (
-                mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True),
-                mock.patch.object(llm_client, "_OPENER", self._loopback_opener()),
-            ):
+            with mock.patch.dict(os.environ, {"K1": "s1", "K2": "s2"}, clear=True):
                 client = LLMClient(cfg)
                 res = client.invoke_result("r", "hi")
             self.assertEqual(res.text, "loopback-ok")
@@ -1111,20 +1107,20 @@ class TestV121ChunkedLoopback(unittest.TestCase):
 
     def test_mid_read_connection_reset_retry_fallback_and_wall_timeout(self) -> None:
         class _ResetResp:
+            status_code = 200
+            reason = "OK"
+            headers: dict = {}
+            raw = None
+
             def __init__(self, delay_s: float = 0.0) -> None:
                 self.delay_s = delay_s
                 self.closed = False
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args) -> bool:
-                return False
-
-            def read1(self, n: int = -1) -> bytes:
+            def iter_content(self, chunk_size: int = 4096):
                 if self.delay_s > 0:
                     time.sleep(self.delay_s)
                 raise ConnectionResetError(54, "Connection reset by peer")
+                yield b""  # pragma: no cover
 
             def close(self) -> None:
                 self.closed = True
@@ -1134,9 +1130,9 @@ class TestV121ChunkedLoopback(unittest.TestCase):
         env = {"GW_KEY": "k1", "DIR_KEY_1": "k2", "DIR_KEY_2": "k3"}
         with mock.patch.dict(os.environ, env, clear=True):
             client = LLMClient(cfg, max_paid_calls=5)
-            with mock.patch("llm_client.time.sleep") as sleep_mock, mock.patch.object(
-                llm_client._OPENER,
-                "open",
+            with mock.patch("llm_client.time.sleep") as sleep_mock, mock.patch(
+                "requests.Session.post",
+                autospec=True,
                 side_effect=[
                     _ResetResp(),
                     _ResetResp(),
@@ -1155,9 +1151,9 @@ class TestV121ChunkedLoopback(unittest.TestCase):
 
         with mock.patch.dict(os.environ, env, clear=True):
             client = LLMClient(cfg, max_paid_calls=5, max_wall_s=0.02)
-            with mock.patch.object(
-                llm_client._OPENER,
-                "open",
+            with mock.patch(
+                "requests.Session.post",
+                autospec=True,
                 side_effect=[
                     _ResetResp(delay_s=0.05),
                     _fake_http_response({"choices": [{"message": {"content": "should-not-fallback"}}]}),
@@ -1256,7 +1252,7 @@ class TestV20UniversalCore(unittest.TestCase):
         ]
         with (
             mock.patch.dict(os.environ, {"FK1": "s1", "FK2": "s2", "BK1": "b1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
             mock.patch("llm_client.time.sleep") as sleep_mock,
         ):
             client = LLMClient(cfg)
@@ -1278,16 +1274,12 @@ class TestV20UniversalCore(unittest.TestCase):
                 "news_leg": [{"name": "paid-slot", "model": "gpt-paid", "provider": "p-paid", "tier": "paid"}]
             },
         }
-        err_429 = urllib.error.HTTPError(
-            "https://example.invalid/paid", 429, "Too Many",
-            hdrs={"Retry-After": "12"},  # type: ignore[arg-type]
-            fp=io.BytesIO(b"slow down"),
-        )
+        err_429 = _make_http_error(429, "slow down", "Too Many", headers={"Retry-After": "12"})
         opener = mock.MagicMock()
         opener.open.side_effect = [err_429, _fake_http_response({"choices": [{"message": {"content": "paid-ok"}}]})]
         with (
             mock.patch.dict(os.environ, {"PK1": "pk-secret"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
             mock.patch("llm_client.time.sleep") as sleep_mock,
         ):
             client = LLMClient(cfg, max_paid_calls=2)
@@ -1355,7 +1347,7 @@ class TestV20UniversalCore(unittest.TestCase):
         opener.open.side_effect = fake_open
         with (
             mock.patch.dict(os.environ, {"LK1": "lk-1"}, clear=True),
-            mock.patch.object(llm_client, "_OPENER", opener),
+            _patch_post(opener),
         ):
             client = LLMClient(cfg)
             client.preflight(["reasoning"])
@@ -1364,6 +1356,184 @@ class TestV20UniversalCore(unittest.TestCase):
         self.assertEqual(seen_timeouts, [300.5])
         self.assertEqual(seen_bodies[0].get("reasoning_effort"), "high")
         self.assertNotIn("max_tokens", seen_bodies[0])
+
+
+class TestV21RequestsAndInteractions(unittest.TestCase):
+    def test_preflight_missing_requests_raises_config_error(self) -> None:
+        cfg = _base_cfg()
+        with mock.patch.dict(os.environ, {"GW_KEY": "k1", "DIR_KEY_1": "k2"}, clear=True):
+            client = LLMClient(cfg, max_paid_calls=1)
+            real_import = __import__
+
+            def fake_import(name, *args, **kwargs):
+                if name == "requests" or name.startswith("requests."):
+                    raise ImportError("No module named 'requests'")
+                return real_import(name, *args, **kwargs)
+
+            with mock.patch("builtins.__import__", side_effect=fake_import):
+                with self.assertRaises(ConfigError) as ctx:
+                    client.preflight(["translate"])
+            self.assertIn("requests", str(ctx.exception))
+
+    def test_compute_fingerprint_content_only(self) -> None:
+        msgs = [{"role": "user", "content": "hello"}]
+        fp1 = compute_fingerprint("gemini-3.8-flash", msgs, {"seed": 7, "thinking_level": "low"})
+        fp2 = compute_fingerprint("gemini-3.8-flash", msgs, {"thinking_level": "low", "seed": 7})
+        fp3 = compute_fingerprint("gemini-3.8-flash", [{"role": "user", "content": "hello!"}], {"seed": 7})
+        self.assertEqual(len(fp1), 16)
+        self.assertEqual(fp1, fp2)
+        self.assertNotEqual(fp1, fp3)
+
+    def test_google_interactions_payload_auth_labels_and_response(self) -> None:
+        seen_reqs: list[_FakeReq] = []
+        events: list[tuple[str, dict]] = []
+
+        def fake_open(req: _FakeReq, timeout=None):
+            seen_reqs.append(req)
+            return _fake_http_response(
+                {
+                    "id": "v1beta_inter_123",
+                    "status": "completed",
+                    "steps": [
+                        {"type": "thought", "content": [{"type": "thought", "summary": "hmm"}]},
+                        {"type": "model_output", "content": [{"type": "text", "text": '{"ok":'}, {"type": "text", "text": "true}"}]},
+                    ],
+                    "usage": {"total_input_tokens": 11, "total_output_tokens": 7, "total_tokens": 18, "total_thought_tokens": 3},
+                }
+            )
+
+        opener = mock.MagicMock()
+        opener.open.side_effect = fake_open
+        cfg = {
+            "schema_version": 1,
+            "defaults": {"call_timeout_s": 30},
+            "providers": {
+                "g-inter": {
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/interactions",
+                    "protocol": "google_interactions",
+                    "secret_names": ["GEMINI_KEY"],
+                    "headers": {"x-goog-api-key": "should-be-stripped", "X-Custom": "yes"},
+                }
+            },
+            "roles": {
+                "analyze": [{"name": "g0", "model": "gemini-3.8-flash", "provider": "g-inter", "tier": "free"}]
+            },
+        }
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+        msgs = [
+            {"role": "system", "content": "sys1"},
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": [{"type": "text", "text": "q2"}]},
+        ]
+        with (
+            mock.patch.dict(os.environ, {"GEMINI_KEY": "AIzaSyTestSecretKey12345678"}, clear=True),
+            _patch_post(opener),
+        ):
+            client = LLMClient(cfg, on_event=lambda ev, **kw: events.append((ev, kw)))
+            client.preflight(["analyze"])
+            res = client.invoke_result(
+                "analyze",
+                messages=msgs,
+                params={
+                    "temperature": 0.4,
+                    "top_p": 0.9,
+                    "top_k": 40,
+                    "reasoning_effort": "high",
+                    "max_tokens": 512,
+                    "stop": "END",
+                    "seed": 42,
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "Out", "schema": schema}},
+                    "previous_interaction_id": "prev_1",
+                },
+                labels={"Env.Name": "Prod 01", "empty_val": ""},
+            )
+
+        self.assertEqual(res.text, '{"ok":true}')
+        self.assertEqual(res.interaction_id, "v1beta_inter_123")
+        self.assertEqual(res.finish_reason, "completed")
+        self.assertEqual(res.usage, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18, "total_thought_tokens": 3})
+        self.assertEqual(res.usage_detail["total_thought_tokens"], 3)
+        self.assertEqual(res.labels, {"Env.Name": "Prod 01", "empty_val": ""})
+        self.assertEqual(len(res.fingerprint or ""), 16)
+        self.assertEqual(res.attempts[0].interaction_id, "v1beta_inter_123")
+        self.assertEqual(res.attempts[0].labels, {"Env.Name": "Prod 01", "empty_val": ""})
+        self.assertEqual(client.tokens, 18)
+
+        body = json.loads(seen_reqs[0].data.decode("utf-8"))
+        self.assertEqual(body["model"], "gemini-3.8-flash")
+        self.assertTrue(body["store"])
+        self.assertEqual(body["system_instruction"], "sys1")
+        self.assertEqual(body["previous_interaction_id"], "prev_1")
+        self.assertEqual(body["input"], [
+            {"type": "user_input", "content": [{"type": "text", "text": "q1"}]},
+            {"type": "model_output", "content": [{"type": "text", "text": "a1"}]},
+            {"type": "user_input", "content": [{"type": "text", "text": "q2"}]},
+        ])
+        self.assertEqual(body["generation_config"], {"thinking_level": "high", "max_output_tokens": 512, "stop_sequences": ["END"], "seed": 42})
+        self.assertEqual(body["response_format"], {"type": "text", "mime_type": "application/json", "schema": schema})
+        self.assertEqual(body["labels"], {"env_name": "prod_01", "empty_val": ""})
+        self.assertEqual(seen_reqs[0].get_header("x-goog-api-key"), "AIzaSyTestSecretKey12345678")
+        self.assertEqual(seen_reqs[0].get_header("X-Custom"), "yes")
+        self.assertIsNone(seen_reqs[0].get_header("Authorization"))
+        self.assertIn("x-goog-api-key: [REDACTED]", scrub("x-goog-api-key: AIzaSyTestSecretKey12345678"))
+        self.assertEqual(events[-1][0], "call_end")
+        self.assertEqual(events[-1][1]["interaction_id"], "v1beta_inter_123")
+
+    def test_google_interactions_errors_and_redirect_guard(self) -> None:
+        pcfg = {"base_url": "https://generativelanguage.googleapis.com/v1beta/interactions", "protocol": "google_interactions", "secret_names": ["GK"]}
+        with mock.patch.dict(os.environ, {"GK": "gk-secret"}, clear=True):
+            with self.assertRaises(BadRequestError):
+                call("hi", model="m", provider_cfg=pcfg, timeout_s=10, params={"unknown_knob": 1})
+            with self.assertRaises(BadRequestError):
+                call("hi", model="m", provider_cfg=pcfg, timeout_s=10, labels={"1st": "bad"})
+            with self.assertRaises(BadRequestError):
+                call(messages=[{"role": "system", "content": "only sys"}], model="m", provider_cfg=pcfg, timeout_s=10)
+
+            opener = mock.MagicMock()
+            opener.open.return_value = _make_http_error(302, "", "Found")
+            with _patch_post(opener):
+                with self.assertRaises(ProviderDown) as ctx:
+                    call("hi", model="m", provider_cfg=pcfg, timeout_s=10)
+            self.assertEqual(ctx.exception.status_code, 302)
+            self.assertEqual(opener.open.call_count, 1)
+
+            with self.assertRaises(ContentFilteredError):
+                llm_client._parse_response(
+                    "google_interactions",
+                    json.dumps({"status": "failed", "error": {"code": "SAFETY_BLOCK", "message": "blocked"}}).encode("utf-8"),
+                )
+            with self.assertRaises(ProviderDown):
+                llm_client._parse_response(
+                    "google_interactions",
+                    json.dumps({"status": "failed", "errors": [{"code": "INTERNAL", "message": "boom"}]}).encode("utf-8"),
+                )
+
+            seen_bodies: list[dict] = []
+            opener2 = mock.MagicMock()
+            opener2.open.side_effect = lambda req, timeout=None: (
+                seen_bodies.append(json.loads(req.data.decode("utf-8"))),
+                _fake_http_response({"id": "i2", "status": "completed", "output_text": "ok"}),
+            )[1]
+            with _patch_post(opener2):
+                call(
+                    "hi",
+                    model="gemini-3.8-flash",
+                    provider_cfg=pcfg,
+                    timeout_s=10,
+                    params={
+                        "reasoning_effort": "low",
+                        "thinking_level": None,
+                        "max_tokens": 256,
+                        "max_output_tokens": None,
+                        "stop": "END",
+                        "stop_sequences": None,
+                    },
+                )
+            self.assertEqual(
+                seen_bodies[0]["generation_config"],
+                {"thinking_level": "low", "max_output_tokens": 256, "stop_sequences": ["END"]},
+            )
 
 
 if __name__ == "__main__":

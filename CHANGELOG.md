@@ -2,6 +2,19 @@
 
 All notable changes to `LLM_Client` are documented in this file.
 
+## [2.1.0] - 2026-12-17
+
+### Added
+- **Mature `requests` HTTP transport (`requirements.txt`: `requests>=2.32,<3`)**: Replaced `urllib.request`/`urllib.error` with lazy-imported thread-local `requests.Session` + `HTTPAdapter(max_retries=0)`, `allow_redirects=False` (3xx treated as non-retryable `ProviderDown`), `stream=True` bounded chunked reading (`4096B` chunks, `16 MiB` max, per-chunk `sock.settimeout(rem)` on `resp.raw._fp.fp.raw._sock`), bounded `512B` error reading, and `x-goog-api-key` redaction in `scrub()`.
+- **Native `protocol: "google_interactions"` REST adapter** (zero SDK): Supports `auth_mode: "x-goog-api-key"` (default for `google_interactions`) / `"bearer"`, `system_instruction` + `Step` array (`user_input` / `model_output`), `store=True` default, `reasoning_effort` -> `generation_config.thinking_level`, `max_tokens`/`max_output_tokens`, `stop`/`stop_sequences`, `seed`, `thinking_summaries`, `response_format` (`json_schema` / `json_object` / `text`), silent omission of `temperature`/`top_p`/`top_k`, fail-fast `BadRequestError` on unsupported params/roles, `labels` normalization (with `""` values allowed, invalid/digit-leading keys rejected fail-fast), and parsing of `id` -> `interaction_id`, `status` -> `finish_reason`, `steps` (`model_output` text) / `output_text`, and `usage_detail` + canonical `usage`.
+- **Content-only `compute_fingerprint(model, messages, params)` & ledger enrichment**: Appended optional `= None` fields (`usage_detail`, `interaction_id`, `labels` on `AttemptRecord`; `fingerprint`, `usage_detail`, `interaction_id`, `labels` on `CallResult`) and optional `labels` parameter on `invoke`, `invoke_result`, `invoke_slot`, and `call`.
+- **Fail-loud `preflight()` dependency check**: Raises `ConfigError` with install hint if `requests` is not installed.
+
+### Changed
+- **Version**: Bumped `__version__` to `"2.1.0"` (`schema_version` remains `1`; 100% backward-compatible with `v2.0.0` contracts; pure-stdlib rollback anchor tagged at `v2.0.0`).
+
+---
+
 ## [2.0.0] - 2026-12-16
 
 ### Breaking Changes

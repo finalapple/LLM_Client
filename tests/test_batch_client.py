@@ -26,5 +26,10 @@ class BatchClientTest(unittest.TestCase):
             {"response": {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}}]}}
         self.assertEqual(batch_client.extract_texts(job), ["ok"])
 
+    def test_extract_texts_rest_shape(self):
+        job = {"metadata": {"output": {"inlinedResponses": {"inlinedResponses": [
+            {"response": {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]}}]}}}}
+        self.assertEqual(batch_client.extract_texts(job), ["ok"])
+
 if __name__ == "__main__":
     unittest.main()

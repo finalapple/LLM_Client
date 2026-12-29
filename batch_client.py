@@ -53,8 +53,8 @@ def extract_texts(job: dict) -> list[str]:
     dest = job.get("dest") or (job.get("response") or {}).get("dest") or {}
     items = dest.get("inlined_responses") or dest.get("inlinedResponses") or []
     if not items:  # REST shape: metadata.output.inlinedResponses.inlinedResponses
-        out = ((job.get("metadata") or {}).get("output") or {}).get("inlinedResponses") or {}
-        items = out.get("inlinedResponses") or []
+        outp = ((job.get("metadata") or {}).get("output") or {}).get("inlinedResponses") or {}
+        items = outp.get("inlinedResponses") or []
     for item in items:
         resp = item.get("response") or {}
         parts = []

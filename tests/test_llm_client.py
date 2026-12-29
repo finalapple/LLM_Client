@@ -1620,6 +1620,7 @@ class TestV21RequestsAndInteractions(unittest.TestCase):
                     "seed": 42,
                     "response_format": {"type": "json_schema", "json_schema": {"name": "Out", "schema": schema}},
                     "previous_interaction_id": "prev_1",
+                    "cache_control": {"mode": "off"},
                 },
                 labels={"Env.Name": "Prod 01", "empty_val": ""},
             )
@@ -1640,6 +1641,7 @@ class TestV21RequestsAndInteractions(unittest.TestCase):
         self.assertTrue(body["store"])
         self.assertEqual(body["system_instruction"], "sys1")
         self.assertEqual(body["previous_interaction_id"], "prev_1")
+        self.assertEqual(body["cache_control"], {"mode": "off"})
         self.assertEqual(body["input"], [
             {"type": "user_input", "content": [{"type": "text", "text": "q1"}]},
             {"type": "model_output", "content": [{"type": "text", "text": "a1"}]},

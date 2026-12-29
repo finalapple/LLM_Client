@@ -5,6 +5,7 @@ All notable changes to `LLM_Client` are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **`batch_client.py`**: Gemini Batch API inline client (50% cost, non-urgent jobs: weekly/monthly review + backtest drafting; QDII daily stays Standard). `service_tier` (flex/priority) passthrough tested for `google_interactions`.
 - **`cache_control` passthrough documented/tested for `google_interactions`**: set slot `params.cache_control={"mode":"off"}` to opt out of Gemini 4 implicit cache writes (paid 1.25x from 2027-01-12); pass on every request, not inherited.
 
 ## [2.1.0] - 2026-12-17

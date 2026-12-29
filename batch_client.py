@@ -51,7 +51,11 @@ def wait_batch(name: str, api_key: str | None = None, poll_s: float = 30,
 def extract_texts(job: dict) -> list[str]:
     out = []
     dest = job.get("dest") or (job.get("response") or {}).get("dest") or {}
-    for item in dest.get("inlined_responses") or dest.get("inlinedResponses") or []:
+    items = dest.get("inlined_responses") or dest.get("inlinedResponses") or []
+    if not items:  # REST shape: metadata.output.inlinedResponses.inlinedResponses
+        out = ((job.get("metadata") or {}).get("output") or {}).get("inlinedResponses") or {}
+        items = out.get("inlinedResponses") or []
+    for item in items:
         resp = item.get("response") or {}
         parts = []
         for cand in resp.get("candidates") or []:
